@@ -28,26 +28,18 @@ enum InternetStatus: Equatable {
     }
 }
 
-enum StatusBarStatus: Equatable {
-    case internet(InternetStatus)
-    case switchingToHotspot
-}
-
 @MainActor
 final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = AppModel()
 
     private(set) var config: AppConfig, state: AppState, permissionStatus: CLAuthorizationStatus
     private(set) var networks: [WiFiNetwork] = []
-    private var internetStatus: InternetStatus = .waitingForPath {
-        didSet { updateStatusBarStatus() }
-    }
-    private(set) var statusBarStatus: StatusBarStatus = .internet(.waitingForPath) {
+    private(set) var internetStatus: InternetStatus = .waitingForPath {
         didSet {
-            if statusBarStatus != oldValue { onStatusBarStatusChange?(statusBarStatus) }
+            if internetStatus != oldValue { onInternetStatusChange?(internetStatus) }
         }
     }
-    var onStatusBarStatusChange: ((StatusBarStatus) -> Void)?
+    var onInternetStatusChange: ((InternetStatus) -> Void)?
 
     private let store = AppStore(), locationManager = CLLocationManager()
     private let wifiMonitor = WiFiMonitor(), wifiRecovery = WiFiRecovery(), wifiControlLock = WiFiControlLock()
@@ -101,7 +93,6 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             if self.hotspot.enabled { self.hotspotSearchStartedAt = self.hotspotSearchStartedAt ?? .now; self.wifiRecoveryDetail = self.hotspot.status }
             else { self.hotspotSearchStartedAt = nil }
             self.updateHotspotConfirmPolling()
-            self.updateStatusBarStatus()
         }
         wifiRecovery.onResult = { [weak self] result in
             guard let self, self.started, !self.networkSleeping else { return }
@@ -193,14 +184,6 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         pathMonitor?.cancel()
         pathMonitor = nil
         lastPathSignature = nil
-    }
-
-    private func updateStatusBarStatus() {
-        if internetStatus != .sleeping, shouldPauseCampusSearchForHotspot(enabled: hotspot.enabled, phase: hotspot.phase) {
-            statusBarStatus = .switchingToHotspot
-        } else {
-            statusBarStatus = .internet(internetStatus)
-        }
     }
 
     private func clearOwnedHotspot() { ownedHotspotSSID = nil; ownedHotspotBSSID = nil; lastRequestedHotspotSSID = nil }

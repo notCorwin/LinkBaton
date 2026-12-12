@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import LinkBatonCore
-import Symbols
 
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
@@ -26,46 +25,32 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             icon.centerXAnchor.constraint(equalTo: button.centerXAnchor), icon.centerYAnchor.constraint(equalTo: button.centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 20), icon.heightAnchor.constraint(equalToConstant: 20)
         ])
-        updateIcon(for: model.statusBarStatus, animated: false)
+        updateIcon(for: model.internetStatus)
         menu.delegate = self; menu.autoenablesItems = false; item.menu = menu
-        model.onStatusBarStatusChange = { [weak self] status in
-            self?.updateIcon(for: status, animated: true)
+        model.onInternetStatusChange = { [weak self] status in
+            self?.updateIcon(for: status)
         }
     }
 
     func stop() {
-        menuRefreshTimer?.invalidate(); menuRefreshTimer = nil; model.onStatusBarStatusChange = nil; icon.removeAllSymbolEffects()
+        menuRefreshTimer?.invalidate(); menuRefreshTimer = nil; model.onInternetStatusChange = nil
         let key = item.autosaveName.map { "NSStatusItem Preferred Position \($0)" }
         let position = key.flatMap { UserDefaults.standard.object(forKey: $0) }
         NSStatusBar.system.removeStatusItem(item)
         if let key, let position { UserDefaults.standard.set(position, forKey: key) }
     }
 
-    private func updateIcon(for status: StatusBarStatus, animated: Bool) {
-        let name: String, label: String
-        switch status {
-        case .switchingToHotspot:
-            name = "arrow.triangle.2.circlepath"
-            label = "正在切换到个人热点"
-        case .internet(let internet):
-            name = switch internet {
-            case .waitingForPath: "hourglass"
-            case .pathAvailable: "network"
-            case .pathUnavailable: "network.slash"
-            case .sleeping: "moon.zzz"
-            }
-            label = "互联网：\(internet.title)"
+    private func updateIcon(for status: InternetStatus) {
+        let name = switch status {
+        case .waitingForPath, .pathUnavailable: "network.slash"
+        case .pathAvailable: "network"
+        case .sleeping: "moon.zzz"
         }
+        let label = "互联网：\(status.title)"
         item.button?.setAccessibilityLabel(label)
-        let base = NSImage(systemSymbolName: name, accessibilityDescription: label) ?? NSImage(size: NSSize(width: 17, height: 17))
-        let img = base.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 17, weight: .regular).applying(.preferringHierarchical())) ?? base
-        icon.removeAllSymbolEffects()
-        if animated { icon.setSymbolImage(img, contentTransition: .replace.upUp.byLayer) } else { icon.image = img }
-        switch status {
-        case .switchingToHotspot: icon.addSymbolEffect(.rotate, options: .repeating)
-        case .internet(.pathUnavailable): icon.addSymbolEffect(.pulse, options: .repeating)
-        case .internet: break
-        }
+        let base = NSImage(systemSymbolName: name, accessibilityDescription: label)
+        let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular).applying(.preferringHierarchical())
+        icon.image = base?.withSymbolConfiguration(config) ?? base
     }
 
     func menuWillOpen(_ menu: NSMenu) {
