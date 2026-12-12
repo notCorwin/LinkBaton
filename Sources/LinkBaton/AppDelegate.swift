@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import NetworkAutoCore
+import LinkBatonCore
 import ServiceManagement
 
 @MainActor
@@ -26,7 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppModel.shared.start()
         statusBar = StatusBarController(model: AppModel.shared)
         updateActivationPolicy()
-        if let path = ProcessInfo.processInfo.environment["NETWORK_AUTO_READY_FILE"], !path.isEmpty {
+        let environment = ProcessInfo.processInfo.environment
+        if let path = environment["LINKBATON_READY_FILE"] ?? environment["NETWORK_AUTO_READY_FILE"], !path.isEmpty {
             FileManager.default.createFile(atPath: path, contents: Data())
         }
     }
@@ -81,6 +82,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-enum NetworkAutoApp {
+enum LinkBatonApp {
     @MainActor static func main() { let app = NSApplication.shared; let delegate = AppDelegate(); app.delegate = delegate; app.run() }
 }

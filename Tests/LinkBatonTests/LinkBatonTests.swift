@@ -3,10 +3,10 @@ import Foundation
 import HotspotCore
 import Network
 import Testing
-@testable import NetworkAutoCore
+@testable import LinkBatonCore
 
-@Suite("NetworkAutoCore")
-struct NetworkAutoCoreTests {
+@Suite("LinkBatonCore")
+struct LinkBatonCoreTests {
 
     @Test("Usable IPv4 validation and deterministic primary address selection")
     func ipv4Selection() {
@@ -54,7 +54,7 @@ struct NetworkAutoCoreTests {
 
     @Test("HTTP login over direct and system proxy routes", arguments: [false, true])
     func httpLogin(proxy: Bool) async throws {
-        let queue = DispatchQueue(label: "com.nowaywastaken.networkauto.test-server"), listener = try NWListener(using: .tcp, on: .any)
+        let queue = DispatchQueue(label: "com.nowaywastaken.linkbaton.test-server"), listener = try NWListener(using: .tcp, on: .any)
         let ready = AsyncGate(), requestDone = AsyncGate(), captured = LockedBox("")
         listener.stateUpdateHandler = { if case .ready = $0 { ready.open() } }
         listener.newConnectionHandler = { conn in
@@ -135,7 +135,7 @@ struct NetworkAutoCoreTests {
 
     @Test("AppInstanceLock prevents duplicate instances")
     func instanceLock() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("csust-lock-\(UUID().uuidString)")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("linkbaton-lock-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let lockPath = root.appendingPathComponent("run.lock")
@@ -220,9 +220,9 @@ struct NetworkAutoCoreTests {
 }
 
 private func withTempEnv(_ tag: String, _ body: (AppPaths, UserDefaults) async throws -> Void) async throws {
-    let id = UUID().uuidString, root = FileManager.default.temporaryDirectory.appendingPathComponent("csust-\(tag)-\(id)"), data = root.appendingPathComponent("data", isDirectory: true)
+    let id = UUID().uuidString, root = FileManager.default.temporaryDirectory.appendingPathComponent("linkbaton-\(tag)-\(id)"), data = root.appendingPathComponent("data", isDirectory: true)
     let paths = AppPaths(data: data, legacyConfig: data.appendingPathComponent("config.json"), legacyState: data.appendingPathComponent("state.json"), logs: root.appendingPathComponent("logs", isDirectory: true))
-    let suite = "csust-\(tag)-\(id)", defaults = UserDefaults(suiteName: suite)!
+    let suite = "linkbaton-\(tag)-\(id)", defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
     try await body(paths, defaults)
 }

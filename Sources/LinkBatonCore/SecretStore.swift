@@ -38,10 +38,11 @@ public final class KeychainSecretStore: SecretStore, Sendable {
 
     public func savePassword(_ password: String) throws {
         guard let data = password.data(using: .utf8) else { throw SecretStoreError.encodingFailure }
-        let attrs: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]
+        let attrs: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+                                    kSecAttrLabel as String: AppConstants.displayName]
         var status = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
         if status == errSecItemNotFound {
-            var q = baseQuery.merging(attrs) { _, n in n }; q[kSecAttrLabel as String] = AppConstants.displayName
+            let q = baseQuery.merging(attrs) { _, n in n }
             status = SecItemAdd(q as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw SecretStoreError.keychainFailure(status, describe(status)) }

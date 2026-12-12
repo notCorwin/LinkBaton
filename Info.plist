@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Csust-Network-Automation</string>
+	<string>LinkBaton</string>
 	<key>CFBundleExecutable</key>
-	<string>NetworkAuto</string>
+	<string>LinkBaton</string>
 	<key>CFBundleIconFile</key>
-	<string>NetworkAuto.icns</string>
+	<string>LinkBaton.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.nowaywastaken.csustautologin</string>
 	<key>CFBundleName</key>
-	<string>NetworkAuto</string>
+	<string>LinkBaton</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

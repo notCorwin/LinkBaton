@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LinkBatonCore
 import Symbols
 
 @MainActor
@@ -10,9 +11,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     init(model: AppModel) {
         self.model = model
         super.init()
-        item.autosaveName = "NetworkAuto"
+        let defaults = UserDefaults.standard
+        let positionKey = "NSStatusItem Preferred Position \(AppConstants.displayName)"
+        if defaults.object(forKey: positionKey) == nil,
+           let position = defaults.object(forKey: "NSStatusItem Preferred Position NetworkAuto") {
+            defaults.set(position, forKey: positionKey)
+        }
+        item.autosaveName = AppConstants.displayName
         guard let button = item.button else { return }
-        button.window?.title = "NetworkAuto"; button.image = nil
+        button.window?.title = AppConstants.displayName; button.image = nil
         icon.translatesAutoresizingMaskIntoConstraints = false; icon.imageScaling = .scaleProportionallyUpOrDown
         button.addSubview(icon)
         NSLayoutConstraint.activate([

@@ -3,13 +3,13 @@ import Darwin
 import Foundation
 
 public enum AppConstants {
-    public static let displayName = "Csust-Network-Automation"
+    public static let displayName = "LinkBaton"
     public static let bundleIdentifier = "com.nowaywastaken.csustautologin"
     public static let defaultCampusSSID = "CSUST-Student"
     public static let defaultCampusLoginURL = URL(string: "https://login.csust.edu.cn:802/eportal/portal/login")!
     public static let defaultCampusPortalPageURL = URL(string: "https://login.csust.edu.cn")!
     public static let loginRequestTimeoutSecs: TimeInterval = 15
-    public static let settingsWindowIdentifier = "com.nowaywastaken.networkauto.settings"
+    public static let settingsWindowIdentifier = "com.nowaywastaken.linkbaton.settings"
 }
 
 public struct AppError: Error, LocalizedError, Sendable, Equatable {

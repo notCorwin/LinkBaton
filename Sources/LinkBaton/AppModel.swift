@@ -3,7 +3,7 @@ import CoreLocation
 import Foundation
 import HotspotCore
 import Network
-import NetworkAutoCore
+import LinkBatonCore
 import ServiceManagement
 
 enum InternetStatus: Equatable {
@@ -53,7 +53,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     private let wifiMonitor = WiFiMonitor(), wifiRecovery = WiFiRecovery(), wifiControlLock = WiFiControlLock()
     private let hotspot = HotspotController(discovery: RemoteHotspotDiscovery(), joiner: WiFiJoiner())
     private let hotspotIdentityCache = HotspotIdentityCache(), engineSnapshot = EngineSnapshot()
-    private let pathQueue = DispatchQueue(label: "com.nowaywastaken.networkauto.path")
+    private let pathQueue = DispatchQueue(label: "com.nowaywastaken.linkbaton.path")
     private var pathMonitor: NWPathMonitor?, pathMonitorGeneration: UInt64 = 0
 
     private var ownsWiFiControl = false, wifiControlIssue: WiFiControlIssue?, networkSleeping = false

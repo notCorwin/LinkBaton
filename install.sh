@@ -5,9 +5,9 @@ cd "$(dirname "$0")"
 
 LABEL="com.nowaywastaken.csustautologin"
 DOMAIN="gui/$(id -u)"
-APP_NAME="NetworkAuto"
-LEGACY_NAME="CampusAutoLogin"
-APP_SOURCE="${APP_SOURCE:-$(pwd)/target/NetworkAuto.app}"
+APP_NAME="LinkBaton"
+LEGACY_NAMES=(NetworkAuto CampusAutoLogin)
+APP_SOURCE="${APP_SOURCE:-$(pwd)/target/$APP_NAME.app}"
 APP_DEST="${APP_DEST:-$HOME/Applications/$APP_NAME.app}"
 APP_EXEC="$APP_DEST/Contents/MacOS/$APP_NAME"
 DATA_DIR="${DATA_DIR:-$HOME/Library/Application Support/csust-auto-login}"
@@ -17,11 +17,27 @@ ACTION="${1:-install}"
 
 old_loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
 stop_old_service() { old_loaded && launchctl bootout "$DOMAIN/$LABEL" || true; }
-app_pids() { ps -axo pid=,command= | awk '{ p=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/,""); if ($0 ~ /\/(NetworkAuto\.app\/Contents\/MacOS\/NetworkAuto|CampusAutoLogin\.app\/Contents\/MacOS\/CampusAutoLogin)$/) print p }'; }
 legacy_apps() {
-  for app in "$HOME/Applications/$LEGACY_NAME.app" "/Applications/$LEGACY_NAME.app"; do
-    [[ -x "$app/Contents/MacOS/$LEGACY_NAME" && "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] && printf '%s\n' "$app"
+  local dir name app
+  for dir in "$HOME/Applications" /Applications; do
+    for name in "${LEGACY_NAMES[@]}"; do
+      app="$dir/$name.app"
+      [[ "$app" != "$APP_DEST" && -x "$app/Contents/MacOS/$name" ]] || continue
+      [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
+      printf '%s\n' "$app"
+    done
   done
+}
+legacy_executable() {
+  local name="${1##*/}"
+  printf '%s/Contents/MacOS/%s\n' "$1" "${name%.app}"
+}
+app_pids() {
+  {
+    printf '%s\n' "$APP_EXEC"
+    while IFS= read -r app; do legacy_executable "$app"; done < <(legacy_apps)
+  } | awk 'NR == FNR { paths[$0] = 1; next }
+    { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 in paths) print pid }' - <(ps -axo pid=,command=)
 }
 wait_for_pids() {
   for _ in {1..20}; do
@@ -31,13 +47,13 @@ wait_for_pids() {
 }
 quit_app() {
   [[ -x "$APP_EXEC" ]] && "$APP_EXEC" --unregister >/dev/null 2>&1 || true
-  while IFS= read -r app; do "$app/Contents/MacOS/$LEGACY_NAME" --unregister >/dev/null 2>&1 || true; done < <(legacy_apps)
+  while IFS= read -r app; do "$(legacy_executable "$app")" --unregister >/dev/null 2>&1 || true; done < <(legacy_apps)
   osascript -e "tell application id \"$LABEL\" to quit" >/dev/null 2>&1 || true
   for pid in $1; do kill -TERM "$pid" 2>/dev/null || true; done
 }
 reopen_installed() {
   if [[ -d "$APP_DEST" ]]; then open "$APP_DEST" >/dev/null 2>&1 || true
-  else while IFS= read -r app; do open "$app" >/dev/null 2>&1 || true; done < <(legacy_apps); fi
+  else while IFS= read -r app; do open "$app" >/dev/null 2>&1 && break; done < <(legacy_apps); fi
 }
 switch_app() {
   rm -rf "$3"
@@ -46,7 +62,7 @@ switch_app() {
   rm -rf "$2"; [[ -e "$3" ]] && mv "$3" "$2" || true; return 1
 }
 run_self_test() {
-  local root; root="$(mktemp -d "${TMPDIR:-/tmp}/network-auto-install.XXXXXX")"; trap 'rm -rf "$root"' RETURN
+  local root; root="$(mktemp -d "${TMPDIR:-/tmp}/linkbaton-install.XXXXXX")"; trap 'rm -rf "$root"' RETURN
   mkdir -p "$root/destination/Contents" "$root/staged/Contents"
   printf 'old' > "$root/destination/Contents/version"; printf 'new' > "$root/staged/Contents/version"
   switch_app "$root/staged" "$root/destination" "$root/previous"
@@ -116,4 +132,4 @@ done
 
 rm -f "$OLD_PLIST"; while IFS= read -r app; do rm -rf "$app"; done < <(legacy_apps)
 SWITCH_STARTED=false
-echo "安装完成（PID ${new_pid}，版本 ${EXPECTED_VERSION}）。配置：菜单栏 → 设置…；卸载：bash install.sh uninstall"
+echo "$APP_NAME 安装完成（PID ${new_pid}，版本 ${EXPECTED_VERSION}）。配置：菜单栏 → 设置…；卸载：bash install.sh uninstall"

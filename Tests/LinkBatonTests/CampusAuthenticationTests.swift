@@ -1,6 +1,6 @@
 import Testing
 
-@testable import NetworkAutoCore
+@testable import LinkBatonCore
 
 @Suite("Campus authentication")
 struct CampusAuthenticationTests {

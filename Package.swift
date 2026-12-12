@@ -9,16 +9,16 @@ let hotspotDep: Package.Dependency = (localHotspot?.isEmpty == false)
 let hotspotCore: Target.Dependency = .product(name: "HotspotCore", package: "sequoia-hotspot")
 
 let package = Package(
-    name: "NetworkAuto",
+    name: "LinkBaton",
     platforms: [.macOS(.v15)],
     products: [
-        .library(name: "NetworkAutoCore", targets: ["NetworkAutoCore"]),
-        .executable(name: "NetworkAuto", targets: ["NetworkAuto"])
+        .library(name: "LinkBatonCore", targets: ["LinkBatonCore"]),
+        .executable(name: "LinkBaton", targets: ["LinkBaton"])
     ],
     dependencies: [hotspotDep],
     targets: [
-        .target(name: "NetworkAutoCore", dependencies: [hotspotCore]),
-        .executableTarget(name: "NetworkAuto", dependencies: ["NetworkAutoCore", hotspotCore]),
-        .testTarget(name: "NetworkAutoTests", dependencies: ["NetworkAutoCore", hotspotCore])
+        .target(name: "LinkBatonCore", dependencies: [hotspotCore]),
+        .executableTarget(name: "LinkBaton", dependencies: ["LinkBatonCore", hotspotCore]),
+        .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore", hotspotCore])
     ]
 )

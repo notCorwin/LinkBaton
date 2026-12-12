@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import NetworkAutoCore
+import LinkBatonCore
 
 @MainActor
 final class SettingsWindowController: NSWindowController {
