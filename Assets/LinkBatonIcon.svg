@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>LinkBaton</title>
+  <defs>
+    <linearGradient id="blue" x1="0%" y1="0%" x2="30%" y2="100%">
+      <stop stop-color="#3186FF"/>
+      <stop offset="1" stop-color="#1546E0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M48 12H80C106 12 116 22 116 48V80C116 106 106 116 80 116H48C22 116 12 106 12 80V48C12 22 22 12 48 12Z"/>
+  <g transform="rotate(-45 64 64)" fill="none" stroke-width="11" stroke-linecap="round">
+    <path stroke="#FFF" d="M54 47H44a17 17 0 0 0 0 34h10M74 47h10a17 17 0 0 1 0 34H74"/>
+    <path stroke="#75FFED" d="M52 64H76"/>
+  </g>
+</svg>

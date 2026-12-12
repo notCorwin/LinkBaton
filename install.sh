@@ -7,13 +7,23 @@ LABEL="com.nowaywastaken.csustautologin"
 DOMAIN="gui/$(id -u)"
 APP_NAME="LinkBaton"
 LEGACY_NAMES=(NetworkAuto CampusAutoLogin)
-APP_SOURCE="${APP_SOURCE:-$(pwd)/target/$APP_NAME.app}"
 APP_DEST="${APP_DEST:-$HOME/Applications/$APP_NAME.app}"
 APP_EXEC="$APP_DEST/Contents/MacOS/$APP_NAME"
 DATA_DIR="${DATA_DIR:-$HOME/Library/Application Support/csust-auto-login}"
 OLD_PLIST="${OLD_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 ACTION="${1:-install}"
-[[ $# -le 1 ]] || { echo "用法：bash install.sh [install|uninstall|self-test]" >&2; exit 2; }
+usage() {
+  echo "用法：./install.sh [install|uninstall|self-test]"
+  echo "默认编译并安装或替换 ${APP_DEST}，保留设置和日志。"
+  echo "已有构建时可跳过编译：APP_SOURCE=/path/to/LinkBaton.app ./install.sh"
+}
+[[ $# -le 1 ]] || { usage >&2; exit 2; }
+
+is_linkbaton() {
+  [[ -x "$1/Contents/MacOS/$APP_NAME" &&
+     "$(plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null)" == "$LABEL" &&
+     "$(plutil -extract CFBundleExecutable raw -o - "$1/Contents/Info.plist" 2>/dev/null)" == "$APP_NAME" ]]
+}
 
 old_loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
 stop_old_service() { old_loaded && launchctl bootout "$DOMAIN/$LABEL" || true; }
@@ -75,17 +85,27 @@ run_self_test() {
 }
 
 case "$ACTION" in
+  -h|--help) usage; exit 0 ;;
   self-test) run_self_test; exit 0 ;;
-  uninstall)
-    stop_old_service; old_pids="$(app_pids)"; quit_app "$old_pids"; wait_for_pids "$old_pids" || true
-    rm -rf "$APP_DEST" "$OLD_PLIST"; while IFS= read -r app; do rm -rf "$app"; done < <(legacy_apps)
-    echo "已卸载 App 和旧登录启动配置；配置与日志已保留。"; exit 0 ;;
-  install) ;;
-  *) echo "用法：bash install.sh [install|uninstall|self-test]" >&2; exit 2 ;;
+  install|uninstall) ;;
+  *) usage >&2; exit 2 ;;
 esac
 
-bash build.sh
-[[ -x "$APP_SOURCE/Contents/MacOS/$APP_NAME" ]]
+if [[ -L "$APP_DEST" ]] || { [[ -e "$APP_DEST" ]] && ! is_linkbaton "$APP_DEST"; }; then
+  echo "目标是符号链接或不是 ${APP_NAME}，已停止操作：$APP_DEST" >&2
+  exit 1
+fi
+if [[ "$ACTION" == uninstall ]]; then
+  stop_old_service; old_pids="$(app_pids)"; quit_app "$old_pids"; wait_for_pids "$old_pids" || true
+  rm -rf "$APP_DEST" "$OLD_PLIST"; while IFS= read -r app; do rm -rf "$app"; done < <(legacy_apps)
+  echo "已卸载 App 和旧登录启动配置；配置与日志已保留。"; exit 0
+fi
+
+if [[ -z "${APP_SOURCE:-}" ]]; then
+  bash build.sh
+  APP_SOURCE="$(pwd)/target/$APP_NAME.app"
+fi
+is_linkbaton "$APP_SOURCE" || { echo "无效的 $APP_NAME 应用：$APP_SOURCE" >&2; exit 1; }
 install -d -m 700 "$DATA_DIR" "$HOME/Applications"
 STAGING_DIR="$(mktemp -d "$DATA_DIR/install.XXXXXX")"
 NEW_APP="$STAGING_DIR/new-app"; PREVIOUS_APP="$STAGING_DIR/previous-app"
@@ -109,7 +129,7 @@ cleanup() {
 trap cleanup EXIT
 
 ditto "$APP_SOURCE" "$NEW_APP"
-[[ -x "$NEW_APP/Contents/MacOS/$APP_NAME" ]] && codesign --verify --deep --strict "$NEW_APP"
+codesign --verify --deep --strict "$NEW_APP"
 EXPECTED_VERSION="$(plutil -extract CFBundleVersion raw -o - "$NEW_APP/Contents/Info.plist")"
 [[ -f "$OLD_PLIST" ]] && cp -p "$OLD_PLIST" "$STAGING_DIR/previous.plist"
 
@@ -120,8 +140,10 @@ if ! switch_app "$NEW_APP" "$APP_DEST" "$PREVIOUS_APP"; then
 fi
 SWITCH_STARTED=true
 
-open "$APP_DEST"; new_pid=""
-for _ in {1..10}; do
+READY_FILE="$STAGING_DIR/ready"
+open --env "LINKBATON_READY_FILE=$READY_FILE" "$APP_DEST"; new_pid=""
+for _ in {1..40}; do
+  if [[ ! -f "$READY_FILE" ]]; then sleep 0.25; continue; fi
   candidate="$(app_pids | head -n 1)"
   if [[ -n "$candidate" && "$(ps -p "$candidate" -o command= | sed 's/^[[:space:]]*//')" == "$APP_EXEC" && "$(plutil -extract CFBundleVersion raw -o - "$APP_DEST/Contents/Info.plist")" == "$EXPECTED_VERSION" ]]; then
     new_pid="$candidate"; break
@@ -132,4 +154,4 @@ done
 
 rm -f "$OLD_PLIST"; while IFS= read -r app; do rm -rf "$app"; done < <(legacy_apps)
 SWITCH_STARTED=false
-echo "$APP_NAME 安装完成（PID ${new_pid}，版本 ${EXPECTED_VERSION}）。配置：菜单栏 → 设置…；卸载：bash install.sh uninstall"
+echo "$APP_DEST 安装完成（PID ${new_pid}，构建号 ${EXPECTED_VERSION}）。配置：菜单栏 → 设置…；卸载：./install.sh uninstall"
