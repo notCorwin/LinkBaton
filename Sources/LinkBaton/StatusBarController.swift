@@ -42,8 +42,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func updateIcon(for status: InternetStatus) {
         let name = switch status {
-        case .waitingForPath, .pathUnavailable: "network.slash"
-        case .pathAvailable: "network"
+        case .waitingForPath, .pathUnavailable, .stalled: "network.slash"
+        case .pathAvailable, .responding: "network"
         case .sleeping: "moon.zzz"
         }
         let label = "互联网：\(status.title)"

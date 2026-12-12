@@ -7,12 +7,14 @@ import LinkBatonCore
 import ServiceManagement
 
 enum InternetStatus: Equatable {
-    case waitingForPath, pathAvailable, pathUnavailable, sleeping
+    case waitingForPath, pathAvailable, responding, stalled, pathUnavailable, sleeping
 
     var title: String {
         switch self {
         case .waitingForPath: "等待网络状态"
         case .pathAvailable: "未验证"
+        case .responding: "近期有响应"
+        case .stalled: "访问异常"
         case .pathUnavailable: "网络路径不可用"
         case .sleeping: "系统休眠中"
         }
@@ -21,7 +23,9 @@ enum InternetStatus: Equatable {
     var detail: String {
         switch self {
         case .waitingForPath: "正在读取 macOS 网络路径。"
-        case .pathAvailable: "macOS 报告网络路径可用。"
+        case .pathAvailable: "系统网络路径可用，暂无近期公网连接结果。"
+        case .responding: "最近 30 秒内有公网 TCP 或 UDP 通信成功。"
+        case .stalled: "有连接持续无响应，请检查网络或代理。"
         case .pathUnavailable: "macOS 当前没有建立可用路径，请检查系统网络设置。"
         case .sleeping: "系统唤醒后重新读取网络路径。"
         }
@@ -47,6 +51,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     private let hotspotIdentityCache = HotspotIdentityCache(), engineSnapshot = EngineSnapshot()
     private let pathQueue = DispatchQueue(label: "com.nowaywastaken.linkbaton.path")
     private var pathMonitor: NWPathMonitor?, pathMonitorGeneration: UInt64 = 0
+    private var trafficTask: Task<Void, Never>?
 
     private var ownsWiFiControl = false, wifiControlIssue: WiFiControlIssue?, networkSleeping = false
     private var ownedHotspotSSID: String?, ownedHotspotBSSID: String?, lastRequestedHotspotSSID: String?
@@ -171,7 +176,6 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
                 guard let self, self.started, !self.networkSleeping, self.pathMonitorGeneration == generation else { return }
                 let pathChanged = self.lastPathSignature != signature
                 self.lastPathSignature = signature
-                self.internetStatus = signature.satisfied ? .pathAvailable : .pathUnavailable
                 self.requestCheck(pathChanged: pathChanged)
             }
         }
@@ -180,10 +184,36 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     private func stopPathMonitoring() {
+        trafficTask?.cancel()
+        trafficTask = nil
         pathMonitorGeneration &+= 1
         pathMonitor?.cancel()
         pathMonitor = nil
         lastPathSignature = nil
+    }
+
+    private func resetTrafficMonitoring() {
+        trafficTask?.cancel()
+        trafficTask = nil
+        guard lastPathSignature?.satisfied == true else {
+            internetStatus = .pathUnavailable
+            return
+        }
+        internetStatus = .pathAvailable
+        trafficTask = Task { [weak self] in
+            let monitor = PassiveConnectivity()
+            while !Task.isCancelled {
+                let status = await monitor.sample()
+                guard !Task.isCancelled, let self else { return }
+                self.internetStatus = switch status {
+                case .unknown: .pathAvailable
+                case .responding: .responding
+                case .stalled: .stalled
+                }
+                do { try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100)) }
+                catch { return }
+            }
+        }
     }
 
     private func clearOwnedHotspot() { ownedHotspotSSID = nil; ownedHotspotBSSID = nil; lastRequestedHotspotSSID = nil }
@@ -429,6 +459,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             hotspot.networkAvailable(true)
         }
         let changed = networks != refreshed
+        if pathChanged || changed { resetTrafficMonitoring() }
         if changed { profileRecognizesHotspot = nil; profileLookupTime = nil; profileLookupGeneration &+= 1 }
         if isLocationAuthorized, profileLookupTime.map({ ContinuousClock.now - $0 >= .seconds(30) }) ?? true {
             profileLookupTime = .now; profileLookupGeneration &+= 1
