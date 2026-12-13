@@ -9,7 +9,6 @@ public enum AppConstants {
   public static let defaultCampusLoginURL = URL(
     string: "https://login.csust.edu.cn:802/eportal/portal/login")!
   public static let loginRequestTimeoutSecs: TimeInterval = 15
-  public static let settingsWindowIdentifier = "com.nowaywastaken.linkbaton.settings"
 }
 
 public struct AppError: Error, LocalizedError, Sendable, Equatable {
@@ -38,12 +37,9 @@ public struct AppConfig: Equatable, Sendable {
     self.launchAtLogin = launchAtLogin
   }
 
-  public func validate() -> Result<CampusCredentials, CredentialError> {
-    Result { () throws(CredentialError) in try CampusCredentials(config: self) }
-  }
-
   var credentials: Result<CampusCredentials, AppError> {
-    validate().mapError { AppError(message: $0.message) }
+    Result { () throws(CredentialError) in try CampusCredentials(config: self) }
+      .mapError { AppError(message: $0.message) }
   }
 }
 
@@ -62,20 +58,21 @@ public struct CampusCredentials: Equatable, Sendable {
 
 public struct AppPaths: Sendable {
   public let data: URL
-  public let legacyConfig: URL
-}
+  public var legacyConfig: URL { data.appendingPathComponent("config.json") }
+  public var passwordFallback: URL { data.appendingPathComponent("password") }
+  public var runLock: URL { data.appendingPathComponent("run.lock") }
 
-extension AppPaths {
-  public init(fileManager: FileManager = .default) {
-    let data = fileManager.homeDirectoryForCurrentUser
+  public init(
+    data: URL = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/csust-auto-login", isDirectory: true)
-    self.init(data: data, legacyConfig: data.appendingPathComponent("config.json"))
+  ) {
+    self.data = data
   }
-}
 
-public func ensurePrivateDirectory(_ url: URL) throws {
-  try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+  public func ensurePrivateDirectory() throws {
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: data.path)
+  }
 }
 
 public enum AppInstanceLockError: Error, LocalizedError, Equatable {
@@ -141,7 +138,9 @@ public final class EngineSnapshot: Sendable {
 
   public init() {}
 
+  @discardableResult
   public func update(networks: [WiFiNetwork], permissionAuthorized: Bool, pathChanged: Bool = false)
+    -> Bool
   {
     state.withLock { current in
       let changed =
@@ -152,6 +151,7 @@ public final class EngineSnapshot: Sendable {
         permissionAuthorized: permissionAuthorized,
         generation: changed ? current.generation &+ 1 : current.generation
       )
+      return changed
     }
   }
 

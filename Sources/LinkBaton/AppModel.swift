@@ -19,12 +19,11 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     var path: PathSignature? { if case .running(let path) = self { path } else { nil } }
   }
 
-  private enum Trigger { case network, pathChanged, campusAppeared, credentials, timeout }
+  private enum Trigger { case network, pathChanged, campusAppeared, recheck }
 
   private let store = AppStore()
   private let locationManager = CLLocationManager()
   private let wifiMonitor = WiFiMonitor()
-  private let wifiRecovery = WiFiRecovery()
   private let wifiControlLock = WiFiControlLock()
   private let hotspot = HotspotController(
     discovery: RemoteHotspotDiscovery(),
@@ -43,7 +42,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
   private var addressMonitor: SCDynamicStore?
   private var campusSearchTask: Task<Void, Never>?
   private var networkTimeout: Task<Void, Never>?
-  private var configSaveTask: Task<Void, Error>?
+  private var configSaveTask: Task<Bool, Error>?
 
   private lazy var engine = AutoLoginEngine(
     store: store, snapshot: engineSnapshot,
@@ -61,9 +60,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
   var isSavingConfig: Bool { configSaveTask != nil }
 
   private var isLocationAuthorized: Bool { locationManager.authorizationStatus == .authorized }
-  private var isWiredEthernet: Bool {
-    lifecycle.path?.satisfied == true && lifecycle.path?.usesEthernet == true
-  }
+  private var isWiredEthernet: Bool { lifecycle.path?.isWiredEthernet == true }
   private var onCampus: Bool { networks.campusNetwork != nil }
   private var canManageWiFi: Bool {
     lifecycle.path != nil && !isWiredEthernet && isLocationAuthorized
@@ -103,29 +100,6 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         self.wifiRecoveryDetail = self.hotspot.status
         self.hotspot.setEnabled(false)
       default: break
-      }
-    }
-    wifiRecovery.onResult = { [weak self] result in
-      guard let self, self.lifecycle.isRunning else { return }
-      self.refreshNetworks()
-      defer { self.updateNetworkTimeout() }
-      if self.onCampus {
-        Task { await self.engine.request() }
-        return
-      }
-      guard self.canManageWiFi, self.campusSearchTask == nil else { return }
-      switch result {
-      case .absent:
-        if self.ownsWiFiControl, self.activeHotspotSSID == nil, self.mayReplaceWithCampus {
-          if !self.hotspot.enabled { self.hotspot.setEnabled(true) }
-          self.hotspot.networkAvailable(false)
-        }
-      case .associationFailed:
-        self.wifiRecoveryDetail = "已发现校园网，连接失败后将继续尝试"
-      case .failed(let message):
-        self.wifiRecoveryDetail = message
-      case .connected, .cancelled:
-        break
       }
     }
     wifiMonitor.onChange = { [weak self] in self?.scheduleCheck() }
@@ -176,7 +150,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
         Task { @MainActor in
           await hotspot.waitUntilIdle()
-          await wifiRecovery.waitUntilIdle()
+          await campusSearchTask?.value
           timeout.cancel()
           finish()
         }
@@ -196,17 +170,16 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     networkTimeout?.cancel()
     networkTimeout = nil
     campusSearchTask?.cancel()
-    campusSearchTask = nil
-    wifiRecovery.cancel()
     pathMonitor?.cancel()
     pathMonitor = nil
+    networks = []
     engineSnapshot.update(
       networks: [], permissionAuthorized: isLocationAuthorized, pathChanged: true)
   }
 
   private func disableHotspot() { if hotspot.enabled { hotspot.setEnabled(false) } }
   private func stopRecovery() {
-    wifiRecovery.cancel()
+    campusSearchTask?.cancel()
     disableHotspot()
   }
 
@@ -246,17 +219,15 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
   private func requestCheck(_ trigger: Trigger = .network) {
     guard lifecycle.path != nil else { return }
-    let previous = engineSnapshot.read().generation
-    refreshNetworks(pathChanged: trigger == .pathChanged)
-    let changed = engineSnapshot.read().generation != previous
+    let changed = refreshNetworks(pathChanged: trigger == .pathChanged)
     guard changed || trigger != .network else { return }
 
     if trigger == .campusAppeared && !changed && onCampus { return }
     networkTimeout?.cancel()
     networkTimeout = nil
     recoverWiFiIfNeeded(campusAppeared: trigger == .campusAppeared)
-    if changed || trigger == .credentials || trigger == .timeout {
-      Task { trigger == .credentials ? await engine.checkNow() : await engine.request() }
+    if changed || trigger == .recheck {
+      Task { await engine.request() }
     }
     if !onCampus { updateNetworkTimeout() }
   }
@@ -269,7 +240,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
       if onCampus {
         currentAuthState?.allowsTimeout == true
       } else {
-        canManageWiFi && campusSearchTask == nil && wifiRecovery.canRequest
+        canManageWiFi && campusSearchTask == nil
           && (hotspot.enabled || mayReplaceWithCampus)
       }
     guard shouldArm else {
@@ -279,7 +250,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     networkTimeout = Task { [weak self] in
       try? await Task.sleep(for: .seconds(15))
       guard !Task.isCancelled else { return }
-      self?.requestCheck(.timeout)
+      self?.requestCheck(.recheck)
     }
   }
 
@@ -321,12 +292,44 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     campusSearchTask = Task { @MainActor [weak self] in
       guard let self else { return }
       await self.hotspot.waitUntilIdle()
-      // A changed path invalidates an ongoing scan. Use the latest snapshot once it exits.
-      await self.wifiRecovery.waitUntilIdle()
+      var outcome: CampusSearchResult?
+      while !Task.isCancelled, self.lifecycle.isRunning, self.canManageWiFi,
+        self.mayReplaceWithCampus
+      {
+        let generation = self.engineSnapshot.read().generation
+        if let result = await CampusSearchResult.searchAndJoin(
+          snapshot: self.engineSnapshot, expectedGeneration: generation,
+          ownedHotspotSSID: self.activeHotspotSSID)
+        {
+          outcome = result
+          break
+        }
+        if self.engineSnapshot.read().generation == generation { break }
+      }
       self.campusSearchTask = nil
-      guard !Task.isCancelled, self.canManageWiFi, self.mayReplaceWithCampus else { return }
-      self.wifiRecovery.request(
-        snapshot: self.engineSnapshot, ownedHotspotSSID: self.activeHotspotSSID)
+      guard self.lifecycle.isRunning else { return }
+      if Task.isCancelled {
+        self.recoverWiFiIfNeeded(campusAppeared: false)
+        if !self.onCampus { self.updateNetworkTimeout() }
+        return
+      }
+      self.refreshNetworks()
+      defer { self.updateNetworkTimeout() }
+      if self.onCampus {
+        Task { await self.engine.request() }
+        return
+      }
+      guard self.canManageWiFi, let outcome else { return }
+      switch outcome {
+      case .absent
+      where self.ownsWiFiControl && self.activeHotspotSSID == nil && self.mayReplaceWithCampus:
+        if !self.hotspot.enabled { self.hotspot.setEnabled(true) }
+        self.hotspot.networkAvailable(false)
+      case .failed(let message):
+        self.wifiRecoveryDetail = message
+      case .connected, .absent:
+        break
+      }
     }
   }
 
@@ -348,25 +351,23 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
   func saveConfig(_ newConfig: AppConfig) async -> Result<String, AppError> {
     guard lifecycle.isActive else { return .failure(AppError(message: "应用正在退出，请重新打开后保存。")) }
     guard configSaveTask == nil else { return .failure(AppError(message: "设置正在保存，请稍后重试。")) }
-    let previous = store.settings
     let store = self.store
     let task = Task.detached(priority: .userInitiated) { try store.saveConfig(newConfig) }
     configSaveTask = task
     defer { configSaveTask = nil }
+    let credentialsChanged: Bool
     do {
-      try await task.value
-    } catch AppStore.StoreError.invalidConfig(let message) {
-      return .failure(AppError(message: message))
+      credentialsChanged = try await task.value
+    } catch let error as CredentialError {
+      return .failure(AppError(message: error.message))
     } catch is SecretStoreError {
       return .failure(AppError(message: "无法保存校园网密码。请解锁系统钥匙串并允许本应用访问后重试。"))
     } catch {
       return .failure(AppError(message: "无法保存设置，请重新打开应用后重试。"))
     }
 
-    let credentialsChanged =
-      newConfig.username != previous.username || newConfig.password != previous.password
     guard lifecycle.isActive else { return .success("设置已保存。") }
-    if credentialsChanged { requestCheck(.credentials) }
+    if credentialsChanged { requestCheck(.recheck) }
     if let launchIssue = syncLaunchAtLogin(enabled: newConfig.launchAtLogin) {
       return .failure(AppError(message: "设置已保存。\(launchIssue)"))
     }
@@ -385,21 +386,21 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     return wifiRecoveryDetail.isEmpty ? "正在等待校园网…" : wifiRecoveryDetail
   }
 
-  private func refreshNetworks(pathChanged: Bool = false) {
+  @discardableResult
+  private func refreshNetworks(pathChanged: Bool = false) -> Bool {
     networks = wifiMonitor.networks()
     if let pending = hotspot.requestedSSID, hotspot.enabled,
-      let bssid = networks.first(where: { $0.ssid == pending && $0.ip != nil && $0.bssid != nil })?
-        .bssid,
-      lifecycle.path?.satisfied == true, lifecycle.path?.usesWiFi == true
+      lifecycle.path?.isWiFiOnline == true,
+      let confirmed = networks.confirmedHotspot(requestedSSID: pending)
     {
-      ownedHotspot = HotspotIdentity(ssid: pending, bssid: bssid)
+      ownedHotspot = confirmed
       hotspot.networkAvailable(true)
     }
     if onCampus {
       ownedHotspot = nil
       disableHotspot()
     }
-    engineSnapshot.update(
+    return engineSnapshot.update(
       networks: networks, permissionAuthorized: isLocationAuthorized, pathChanged: pathChanged)
   }
 

@@ -21,7 +21,7 @@ public actor AutoLoginEngine {
   private let authenticate: AuthenticateClosure
   private let onUpdate: UpdateClosure?
   private var context: UpdateContext?
-  private var session = CampusSession()
+  private var session: CampusSession?
   private var stopped = false
   private var worker: Task<Void, Never>?
 
@@ -38,11 +38,6 @@ public actor AutoLoginEngine {
     self.onUpdate = onUpdate
   }
 
-  public func start() { request() }
-  public func checkNow() {
-    context = nil
-    request()
-  }
   public func stop() {
     stopped = true
     worker?.cancel()
@@ -60,7 +55,7 @@ public actor AutoLoginEngine {
     // Cancelling the owning task also cancels URLSession.data(for:) in flight.
     worker?.cancel()
     self.context = context
-    if !sameSession { session = CampusSession() }
+    if !sameSession { session = nil }
 
     switch CampusSession.prepare(
       networks: current.networks, permissionAuthorized: current.permissionAuthorized,
@@ -68,7 +63,7 @@ public actor AutoLoginEngine {
     ) {
     case .waiting(let state):
       worker = nil
-      session = CampusSession(state: state)
+      session = nil
       publish(state, context)
     case .ready(let credentials, let address):
       worker = Task {
@@ -76,15 +71,16 @@ public actor AutoLoginEngine {
         let stillConnected: @Sendable () -> Bool = { [snapshot, store] in
           !Task.isCancelled && context.isCurrent(snapshot: snapshot, store: store)
         }
-        repeat {
-          guard stillConnected() else { return }
-          session = session.beginningAttempt()
-          if let state = session.state { publish(state, context) }
+        while stillConnected() {
+          let active = CampusSession.begin(from: session)
+          session = active
+          publish(active.state, context)
           let outcome = await authenticate(credentials, address.rawValue, stillConnected)
-          guard stillConnected() else { return }
-          session = session.completing(outcome)
-          if let state = session.state { publish(state, context) }
-        } while session.shouldContinue
+          guard stillConnected(), let completed = active.completing(outcome) else { return }
+          session = completed
+          publish(completed.state, context)
+          if !completed.shouldContinue { return }
+        }
       }
     }
   }

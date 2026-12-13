@@ -32,8 +32,8 @@ struct CampusSession: Equatable, Sendable {
     case ready(CampusCredentials, UsableIPv4Address)
   }
 
-  private(set) var state: AuthState?
-  private(set) var attempt = 0
+  let state: AuthState
+  let attempt: Int
 
   var shouldContinue: Bool { if case .retrying = state { true } else { false } }
 
@@ -42,7 +42,7 @@ struct CampusSession: Equatable, Sendable {
     credentials: Result<CampusCredentials, AppError>
   ) -> Preparation {
     let campus = permissionAuthorized ? networks.campusNetwork : nil
-    return switch (permissionAuthorized, campus, campus?.usableAddress, credentials) {
+    return switch (permissionAuthorized, campus, campus?.address, credentials) {
     case (false, _, _, _): .waiting(.permission)
     case (true, nil, _, _): .waiting(.outside)
     case (true, .some, nil, _): .waiting(.waitingIP)
@@ -51,19 +51,19 @@ struct CampusSession: Equatable, Sendable {
     }
   }
 
-  func beginningAttempt() -> Self {
+  static func begin(from previous: Self? = nil) -> Self {
     Self(
-      state: state == .online ? .confirming : .loggingIn,
-      attempt: attempt < .max ? attempt + 1 : attempt)
+      state: previous?.state == .online ? .confirming : .loggingIn,
+      attempt: previous.map { $0.attempt < .max ? $0.attempt + 1 : $0.attempt } ?? 1)
   }
 
-  func completing(_ outcome: AuthOutcome) -> Self {
+  func completing(_ outcome: AuthOutcome) -> Self? {
     switch outcome {
     case .online: Self(state: .online, attempt: 0)
     case .credentials: Self(state: .credentials, attempt: attempt)
     case .retry(let detail):
       Self(state: attempt < 3 ? .retrying(detail) : .retryFailed(detail), attempt: attempt)
-    case .networkChanged: Self(state: .retryFailed("网络已变化，将重新检查。"), attempt: attempt)
+    case .networkChanged: nil
     }
   }
 }

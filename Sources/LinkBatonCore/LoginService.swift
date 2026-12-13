@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 public enum AuthOutcome: Equatable, Sendable {
   case online, credentials
@@ -10,20 +9,32 @@ public enum AuthOutcome: Equatable, Sendable {
 private enum AuthRoute: CaseIterable, Sendable {
   case direct, system
   var label: String { self == .direct ? "直连" : "系统代理" }
+
+  func proxyDictionary(systemProxy: URL?) -> [AnyHashable: Any]? {
+    switch self {
+    case .direct:
+      return ["HTTPEnable": 0, "HTTPSEnable": 0]
+    case .system:
+      guard let systemProxy,
+        let proxy = URLComponents(url: systemProxy, resolvingAgainstBaseURL: false),
+        let host = proxy.host, let scheme = proxy.scheme?.lowercased()
+      else { return nil }
+      let port = proxy.port ?? (scheme == "https" ? 443 : 80)
+      return [
+        "HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
+        "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port,
+      ]
+    }
+  }
 }
 
-private final class LoginSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-  private let location = Mutex<String?>(nil)
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+  static let shared = NoRedirectDelegate()
 
   func urlSession(
     _ session: URLSession, task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse, newRequest: URLRequest
-  ) async -> URLRequest? {
-    location.withLock { $0 = response.value(forHTTPHeaderField: "Location") }
-    return nil
-  }
-
-  func redirectLocation() -> String? { location.withLock { $0 } }
+  ) async -> URLRequest? { nil }
 }
 
 public enum LoginService {
@@ -67,14 +78,8 @@ public enum LoginService {
       ("wlan_user_mac", "000000000000"), ("wlan_ac_ip", ""), ("wlan_ac_name", ""),
       ("jsVersion", "4.2.1"), ("terminal_type", "1"), ("lang", "zh-cn"), ("v", "8207"),
     ]
-    var origin = URLComponents(url: target, resolvingAgainstBaseURL: false)
-    origin?.path = "/"
-    origin?.query = nil
-    origin?.fragment = nil
-    guard
-      let request = makeRequest(
-        url: target, parameters: params, referer: origin?.url?.absoluteString ?? "")
-    else {
+    let referer = URL(string: "/", relativeTo: target)?.absoluteURL.absoluteString ?? ""
+    guard let request = makeRequest(url: target, parameters: params, referer: referer) else {
       return .retry("认证地址无效")
     }
 
@@ -100,31 +105,17 @@ public enum LoginService {
     cfg.httpShouldSetCookies = false
     cfg.urlCache = nil
     cfg.httpCookieStorage = nil
-    switch route {
-    case .direct:
-      cfg.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0]
-    case .system:
-      if let systemProxy,
-        let proxy = URLComponents(url: systemProxy, resolvingAgainstBaseURL: false),
-        let host = proxy.host, let scheme = proxy.scheme?.lowercased()
-      {
-        let port = proxy.port ?? (scheme == "https" ? 443 : 80)
-        cfg.connectionProxyDictionary = [
-          "HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
-          "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port,
-        ]
-      }
-    }
+    cfg.connectionProxyDictionary = route.proxyDictionary(systemProxy: systemProxy)
 
-    let delegate = LoginSessionDelegate()
-    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    let session = URLSession(
+      configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
     defer { session.invalidateAndCancel() }
     do {
       let (data, response) = try await session.data(for: request)
-      if let redirect = delegate.redirectLocation() { return parseResponse(redirect) }
-      return switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+      let http = response as? HTTPURLResponse
+      return switch http?.statusCode ?? 0 {
       case 200...299: String(data: data, encoding: .utf8).map(parseResponse) ?? .retry("响应读取失败")
-      case 300...399: parseResponse("")
+      case 300...399: parseResponse(http?.value(forHTTPHeaderField: "Location") ?? "")
       case 0: .retry("连接中断")
       case let status: .retry("认证服务器返回 HTTP \(status)")
       }

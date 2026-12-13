@@ -17,7 +17,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.isMovableByWindowBackground = true
-    window.identifier = NSUserInterfaceItemIdentifier(AppConstants.settingsWindowIdentifier)
+    window.identifier = NSUserInterfaceItemIdentifier("com.nowaywastaken.linkbaton.settings")
     window.collectionBehavior = [.managed, .primary]
     window.isReleasedWhenClosed = false
     window.contentView = nil
@@ -55,6 +55,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 }
 
 private struct SettingsView: View {
+  private enum SaveState {
+    case idle, saving
+    case finished(Result<String, AppError>)
+    var isSaving: Bool { if case .saving = self { true } else { false } }
+  }
+
   @State var draft: AppConfig
   let save: (AppConfig) async -> Result<String, AppError>
   let cancel: () -> Void
@@ -63,8 +69,7 @@ private struct SettingsView: View {
   @Environment(\.controlActiveState) private var activeState
   @FocusState private var focus: CredentialField?
   @State private var showingPassword = false
-  @State private var saving = false
-  @State private var feedback: Result<String, AppError>?
+  @State private var saveState: SaveState = .idle
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -82,7 +87,7 @@ private struct SettingsView: View {
       .toggleStyle(.switch)
       .frame(height: 50)
       .settingsGroup()
-      .disabled(saving)
+      .disabled(saveState.isSaving)
 
       actions
     }
@@ -93,7 +98,7 @@ private struct SettingsView: View {
         colors: [.blue.opacity(colorScheme == .dark ? 0.14 : 0.075), .clear],
         startPoint: .topLeading, endPoint: UnitPoint(x: 0.45, y: 0.55))
     }
-    .onChange(of: draft) { feedback = nil }
+    .onChange(of: draft) { if !saveState.isSaving { saveState = .idle } }
     .onChange(of: activeState) {
       if activeState != .key { showingPassword = false }
     }
@@ -160,7 +165,7 @@ private struct SettingsView: View {
     .textFieldStyle(.plain)
     .font(.system(size: 14))
     .settingsGroup()
-    .disabled(saving)
+    .disabled(saveState.isSaving)
   }
 
   private var actions: some View {
@@ -169,12 +174,12 @@ private struct SettingsView: View {
       Spacer(minLength: 0)
       Button(action: cancel) { Text(closeTitle).frame(width: 52) }
         .keyboardShortcut(.cancelAction)
-      Button(action: submit) { Text(saving ? "保存中…" : "保存").frame(width: 52) }
+      Button(action: submit) { Text(saveState.isSaving ? "保存中…" : "保存").frame(width: 52) }
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.defaultAction)
     }
     .controlSize(.large)
-    .disabled(saving)
+    .disabled(saveState.isSaving)
     .padding(.top, 22)
   }
 
@@ -190,12 +195,12 @@ private struct SettingsView: View {
   }
 
   private var closeTitle: String {
-    if case .success = feedback { return "完成" }
+    if case .finished(.success) = saveState { return "完成" }
     return "取消"
   }
 
   @ViewBuilder private var status: some View {
-    if let feedback {
+    if case .finished(let feedback) = saveState {
       let (text, icon, color): (String, String, Color) =
         switch feedback {
         case .success(let message): (message, "checkmark.circle.fill", .green)
@@ -210,20 +215,18 @@ private struct SettingsView: View {
   }
 
   private func submit() {
-    guard !saving else { return }
+    guard !saveState.isSaving else { return }
     showingPassword = false
-    if case .failure(let error) = draft.validate() {
+    do {
+      _ = try CampusCredentials(config: draft)
+    } catch {
       focus = error.field
-      feedback = .failure(AppError(message: error.message))
+      saveState = .finished(.failure(AppError(message: error.message)))
       return
     }
     focus = nil
-    feedback = nil
-    saving = true
-    Task {
-      feedback = await save(draft)
-      saving = false
-    }
+    saveState = .saving
+    Task { saveState = .finished(await save(draft)) }
   }
 }
 

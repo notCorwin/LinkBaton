@@ -20,8 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     do {
       let paths = AppPaths()
-      try ensurePrivateDirectory(paths.data)
-      instanceLock = try AppInstanceLock(path: paths.data.appendingPathComponent("run.lock"))
+      try paths.ensurePrivateDirectory()
+      instanceLock = try AppInstanceLock(path: paths.runLock)
     } catch AppInstanceLockError.alreadyRunning {
       NSLog("\(AppConstants.displayName) 已在运行，退出重复实例。")
       showStartupError("\(AppConstants.displayName) 已经在运行。请使用菜单栏中的现有图标。")

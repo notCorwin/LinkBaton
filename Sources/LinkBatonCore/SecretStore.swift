@@ -49,9 +49,8 @@ public final class KeychainSecretStore: SecretStore, Sendable {
   }
 
   public func savePassword(_ password: String) throws {
-    guard let data = password.data(using: .utf8) else { throw SecretStoreError.encodingFailure }
     let attrs: [String: Any] = [
-      kSecValueData as String: data,
+      kSecValueData as String: Data(password.utf8),
       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
       kSecAttrLabel as String: AppConstants.displayName,
     ]

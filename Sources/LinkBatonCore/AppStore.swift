@@ -4,18 +4,15 @@ import Synchronization
 private let configKeyV2 = "config.v2"
 private let legacyConfigKeyV1 = "config.v1"
 
-private struct StoredPreferences: Codable {
-  let username: String?, launchAtLogin: Bool?
+private struct StoredConfig: Codable {
+  let username: String?, password: String?, launchAtLogin: Bool?
 
   static func encode(_ config: AppConfig) throws -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
-    return try encoder.encode(Self(username: config.username, launchAtLogin: config.launchAtLogin))
+    return try encoder.encode(
+      Self(username: config.username, password: nil, launchAtLogin: config.launchAtLogin))
   }
-}
-
-private struct LegacyStoredConfig: Decodable {
-  let username: String?, password: String?
 }
 
 public final class AppStore: @unchecked Sendable {
@@ -23,12 +20,20 @@ public final class AppStore: @unchecked Sendable {
     var settings: AppConfig
     var credentials: Result<CampusCredentials, AppError>
     var revision: UInt64 = 0
+
+    init(settings: AppConfig, credentials: Result<CampusCredentials, AppError>? = nil) {
+      self.settings = settings
+      self.credentials = credentials ?? settings.credentials
+    }
+
+    static func corrupt(_ message: String, settings: AppConfig = .default) -> Self {
+      Self(settings: settings, credentials: .failure(AppError(message: message)))
+    }
   }
 
   private let defaults: UserDefaults
   private let secretStore: any SecretStore
   private let paths: AppPaths
-  private let passwordFallbackURL: URL
   private let state: Mutex<State>
   private let saveLock = Mutex(())
 
@@ -39,16 +44,14 @@ public final class AppStore: @unchecked Sendable {
     self.defaults = defaults
     self.paths = paths
     self.secretStore = secretStore
-    let pwURL = paths.data.appendingPathComponent("password")
-    passwordFallbackURL = pwURL
     let (initial, migrated) = Self.loadInitialState(
-      defaults: defaults, paths: paths, secretStore: secretStore, passwordFallbackURL: pwURL)
+      defaults: defaults, paths: paths, secretStore: secretStore)
     state = Mutex(initial)
     if migrated { clearLegacy() }
   }
 
   private static func loadInitialState(
-    defaults: UserDefaults, paths: AppPaths, secretStore: any SecretStore, passwordFallbackURL: URL
+    defaults: UserDefaults, paths: AppPaths, secretStore: any SecretStore
   ) -> (State, Bool) {
     var loaded = AppConfig.default
     var legacyPW: String?
@@ -56,11 +59,8 @@ public final class AppStore: @unchecked Sendable {
     let previousPreferences = defaults.data(forKey: configKeyV2)
 
     if let data = previousPreferences {
-      guard let prefs = try? JSONDecoder().decode(StoredPreferences.self, from: data) else {
-        return (
-          State(settings: loaded, credentials: .failure(AppError(message: "配置格式错误，无法读取已保存设置。"))),
-          false
-        )
+      guard let prefs = try? JSONDecoder().decode(StoredConfig.self, from: data) else {
+        return (.corrupt("配置格式错误，无法读取已保存设置。"), false)
       }
       loaded = AppConfig(
         username: prefs.username ?? "", password: "", launchAtLogin: prefs.launchAtLogin ?? true)
@@ -70,14 +70,14 @@ public final class AppStore: @unchecked Sendable {
       ?? (try? Data(contentsOf: paths.legacyConfig)).map({ ($0, "旧配置格式错误，无法完成迁移。") })
     {
       hadLegacy = true
-      guard let legacy = try? JSONDecoder().decode(LegacyStoredConfig.self, from: data) else {
-        return (State(settings: loaded, credentials: .failure(AppError(message: err))), false)
+      guard let legacy = try? JSONDecoder().decode(StoredConfig.self, from: data) else {
+        return (.corrupt(err), false)
       }
       loaded.username = legacy.username ?? ""
-      if let pw = legacy.password, !pw.isEmpty { legacyPW = pw }
+      legacyPW = legacy.password.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    if legacyPW == nil, let pw = try? String(contentsOf: passwordFallbackURL, encoding: .utf8),
+    if legacyPW == nil, let pw = try? String(contentsOf: paths.passwordFallback, encoding: .utf8),
       !pw.isEmpty
     {
       legacyPW = pw
@@ -91,16 +91,14 @@ public final class AppStore: @unchecked Sendable {
         try secretStore.savePassword(legacyPW)
       }
       if previousPreferences != nil || hadLegacy || legacyPW != nil {
-        let encoded = try StoredPreferences.encode(loaded)
+        let encoded = try StoredConfig.encode(loaded)
         if encoded != previousPreferences { defaults.set(encoded, forKey: configKeyV2) }
       }
-      return (
-        State(settings: loaded, credentials: loaded.credentials), hadLegacy || legacyPW != nil
-      )
+      return (State(settings: loaded), hadLegacy || legacyPW != nil)
     } catch {
       if let legacyPW {
         loaded.password = legacyPW
-        return (State(settings: loaded, credentials: loaded.credentials), false)
+        return (State(settings: loaded), false)
       }
       let message =
         if case .encodingFailure? = error as? SecretStoreError {
@@ -108,14 +106,14 @@ public final class AppStore: @unchecked Sendable {
         } else {
           "无法读取校园网密码，请解锁系统钥匙串并允许本应用访问。"
         }
-      return (State(settings: loaded, credentials: .failure(AppError(message: message))), false)
+      return (.corrupt(message, settings: loaded), false)
     }
   }
 
   private func clearLegacy() {
     defaults.removeObject(forKey: legacyConfigKeyV1)
     try? FileManager.default.removeItem(at: paths.legacyConfig)
-    try? FileManager.default.removeItem(at: passwordFallbackURL)
+    try? FileManager.default.removeItem(at: paths.passwordFallback)
   }
 
   public var settings: AppConfig { state.withLock { $0.settings } }
@@ -129,34 +127,24 @@ public final class AppStore: @unchecked Sendable {
     state.withLock { $0.revision == revision }
   }
 
-  public func saveConfig(_ config: AppConfig) throws {
-    let credentials = try config.validate().mapError { StoreError.invalidConfig($0.message) }.get()
-    let encoded = try StoredPreferences.encode(config)
-    try saveLock.withLock { _ in
+  @discardableResult
+  public func saveConfig(_ config: AppConfig) throws -> Bool {
+    let credentials = try CampusCredentials(config: config)
+    let encoded = try StoredConfig.encode(config)
+    return try saveLock.withLock { _ in
       try secretStore.savePassword(credentials.password)
-      state.withLock { current in
-        if case .success = current.credentials,
-          current.settings.username == config.username, current.settings.password == config.password
-        {
-        } else {
-          current.revision &+= 1
-        }
+      let changed = state.withLock { current in
+        let changed = current.credentials != .success(credentials)
+        if changed { current.revision &+= 1 }
         current.settings = config
         current.credentials = .success(credentials)
         if defaults.data(forKey: configKeyV2) != encoded {
           defaults.set(encoded, forKey: configKeyV2)
         }
+        return changed
       }
       clearLegacy()
-    }
-  }
-
-  public enum StoreError: LocalizedError, Equatable {
-    case invalidConfig(String)
-    public var errorDescription: String? {
-      switch self {
-      case .invalidConfig(let reason): reason
-      }
+      return changed
     }
   }
 }

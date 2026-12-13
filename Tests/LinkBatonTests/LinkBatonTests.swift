@@ -158,19 +158,19 @@ struct LinkBatonCoreTests {
       let initialRevision = store.authenticationConfig().revision
 
       let credentials = AppConfig(username: " account ", password: "secret")
-      try store.saveConfig(credentials)
+      #expect(try store.saveConfig(credentials))
       let savedRevision = store.authenticationConfig().revision
       #expect(try savedRevision != initialRevision && store.effectiveConfig().get() == credentials)
 
       var settings = credentials
       settings.launchAtLogin.toggle()
-      try store.saveConfig(settings)
+      #expect(try !store.saveConfig(settings))
       #expect(
         try store.isCurrentAuthenticationConfig(savedRevision)
           && store.effectiveConfig().get() == settings)
 
       settings.password = ""
-      #expect(throws: AppStore.StoreError.invalidConfig("账号或密码为空，请在设置中补充。")) {
+      #expect(throws: CredentialError(field: .password)) {
         try store.saveConfig(settings)
       }
       #expect(store.isCurrentAuthenticationConfig(savedRevision))
@@ -208,6 +208,8 @@ struct LinkBatonCoreTests {
     let wrongBSSID = HotspotIdentity(ssid: "Phone", bssid: "cc")
 
     #expect([hotspot, campus].campusNetwork == campus)
+    #expect([hotspot].confirmedHotspot(requestedSSID: "Phone") == owned)
+    #expect([hotspot].confirmedHotspot(requestedSSID: "Other") == nil)
     #expect([hotspot].verifiedHotspot(owned) == "Phone")
     #expect([hotspot].verifiedHotspot(wrongBSSID) == nil)
     #expect([disconnected].canSwitchToCampus(permissionAuthorized: true, ownedHotspotSSID: nil))
@@ -222,14 +224,6 @@ struct LinkBatonCoreTests {
     #expect(![disconnected].isAwaitingHotspot(requestedSSID: "Phone", campusAppeared: true))
     #expect([hotspot].isAwaitingHotspot(requestedSSID: "Phone", campusAppeared: true))
     #expect(![hotspot].isAwaitingHotspot(requestedSSID: "Other", campusAppeared: false))
-  }
-
-  @Test("Only confirmed campus absence permits a hotspot, regardless of past failures")
-  func hotspotFallback() {
-    for result in [CampusSearchResult.connected, .associationFailed, .failed("scan"), .cancelled] {
-      #expect(!result.shouldTryHotspot)
-    }
-    #expect(CampusSearchResult.absent.shouldTryHotspot)
   }
 
   @Test("Switching to a hotspot discards an in-flight campus login and stops retries")
@@ -265,7 +259,7 @@ struct LinkBatonCoreTests {
             }
             if state == .outside { outside.open() }
           })
-        await engine.start()
+        await engine.request()
         try #require(await entered.wait())
         snapshot.update(networks: [phone], permissionAuthorized: true)
         await engine.request()
@@ -276,7 +270,7 @@ struct LinkBatonCoreTests {
     }
   }
 
-  enum Restart: CaseIterable { case manual, network, credentials }
+  enum Restart: CaseIterable { case network, credentials }
 
   @Test(
     "Duplicate events coalesce, a new check supersedes the in-flight attempt",
@@ -305,12 +299,11 @@ struct LinkBatonCoreTests {
           events.withLock { $0.append(state) }
           if state == .online { completed.open() }
         })
-      await engine.start()
+      await engine.request()
       try #require(await retrying.wait())
       await engine.request()
       #expect(events.withLock { $0.filter { $0 == .loggingIn }.count } == 2)
       switch restart {
-      case .manual: await engine.checkNow()
       case .network:
         snapshot.update(
           networks: [campusNetwork(ip: "10.183.0.2")], permissionAuthorized: true, pathChanged: true
@@ -351,7 +344,7 @@ struct LinkBatonCoreTests {
           if state == .online { recovered.open() }
           if case .retryFailed = state { retriesDone.open() }
         })
-      await engine.start()
+      await engine.request()
       #expect(calls.withLock { $0 } == 0 && lastState.withLock { $0 } == .waitingIP)
       snapshot.update(networks: [campusNetwork(ip: "10.183.0.2")], permissionAuthorized: true)
       await engine.request()
@@ -408,7 +401,7 @@ private func withTempEnv(_ tag: String, _ body: (AppPaths, UserDefaults) async t
   let id = UUID().uuidString
   let root = FileManager.default.temporaryDirectory.appendingPathComponent("linkbaton-\(tag)-\(id)")
   let data = root.appendingPathComponent("data", isDirectory: true)
-  let paths = AppPaths(data: data, legacyConfig: data.appendingPathComponent("config.json"))
+  let paths = AppPaths(data: data)
   let suite = "linkbaton-\(tag)-\(id)"
   let defaults = UserDefaults(suiteName: suite)!
   defer {

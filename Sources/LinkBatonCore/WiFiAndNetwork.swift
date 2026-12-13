@@ -22,40 +22,40 @@ struct UsableIPv4Address: Equatable, Sendable {
 }
 
 public struct HotspotIdentity: Equatable, Sendable {
-  public let ssid: String
-  public let bssid: String
-  public init(ssid: String, bssid: String) {
-    self.ssid = ssid
-    self.bssid = bssid
-  }
+  let ssid: String
+  let bssid: String
 }
 
 public struct WiFiNetwork: Equatable, Sendable {
-  public let interfaceName: String
-  public let ssid: String?
-  public let bssid: String?
-  public let ip: String?
-  let usableAddress: UsableIPv4Address?
+  let interfaceName: String
+  let ssid: String?
+  let bssid: String?
+  let address: UsableIPv4Address?
 
-  public var isLinked: Bool { ssid != nil || bssid != nil || ip != nil }
+  var isLinked: Bool { ssid != nil || bssid != nil || address != nil }
   var isCampus: Bool { ssid == AppConstants.defaultCampusSSID }
 
   func canBeReplacedByCampus(ownedHotspotSSID: String?) -> Bool {
-    ssid.map { $0 == ownedHotspotSSID } ?? (bssid == nil && ip == nil)
+    ssid.map { $0 == ownedHotspotSSID } ?? (bssid == nil && address == nil)
   }
+}
 
+extension WiFiNetwork {
   init(interfaceName: String, ssid: String?, bssid: String?, ip: String?) {
-    self.interfaceName = interfaceName
-    self.ssid = ssid
-    self.bssid = bssid
-    self.ip = ip
-    usableAddress = ip.flatMap(UsableIPv4Address.init)
+    self.init(
+      interfaceName: interfaceName, ssid: ssid, bssid: bssid,
+      address: ip.flatMap(UsableIPv4Address.init))
   }
 }
 
 extension Collection where Element == WiFiNetwork {
   public var campusNetwork: WiFiNetwork? { first(where: \.isCampus) }
   public var firstSSID: String? { compactMap(\.ssid).first }
+
+  public func confirmedHotspot(requestedSSID: String) -> HotspotIdentity? {
+    first(where: { $0.ssid == requestedSSID && $0.address != nil && $0.bssid != nil })?
+      .bssid.map { HotspotIdentity(ssid: requestedSSID, bssid: $0) }
+  }
 
   public func verifiedHotspot(_ owned: HotspotIdentity?) -> String? {
     guard let owned, contains(where: { $0.ssid == owned.ssid && $0.bssid == owned.bssid }) else {
@@ -84,11 +84,14 @@ struct InterfaceIPv4Entry: Equatable, Sendable {
 }
 
 func selectPrimaryIPv4Addresses(from entries: [InterfaceIPv4Entry]) -> [String: UsableIPv4Address] {
-  var result: [String: UsableIPv4Address] = [:]
-  for entry in entries where entry.isUpAndRunning && result[entry.interfaceName] == nil {
-    result[entry.interfaceName] = UsableIPv4Address(entry.ip)
-  }
-  return result
+  Dictionary(
+    entries.compactMap { entry in
+      entry.isUpAndRunning
+        ? UsableIPv4Address(entry.ip).map { (entry.interfaceName, $0) }
+        : nil
+    },
+    uniquingKeysWith: { first, _ in first }
+  )
 }
 
 private func interfaceUsableIPv4Addresses() -> [String: UsableIPv4Address] {
@@ -154,8 +157,7 @@ public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
     let addrs = interfaceUsableIPv4Addresses()
     return (client.interfaces() ?? []).compactMap { iface in
       iface.interfaceName.map {
-        WiFiNetwork(
-          interfaceName: $0, ssid: iface.ssid(), bssid: iface.bssid(), ip: addrs[$0]?.rawValue)
+        WiFiNetwork(interfaceName: $0, ssid: iface.ssid(), bssid: iface.bssid(), address: addrs[$0])
       }
     }
   }
@@ -184,11 +186,14 @@ public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
 }
 
 public struct PathSignature: Equatable, Sendable {
-  public let satisfied: Bool
-  public let usesWiFi: Bool
-  public let usesEthernet: Bool
-  public let interfaces: [String]
-  public let gateways: [String]
+  private let satisfied: Bool
+  private let usesWiFi: Bool
+  private let usesEthernet: Bool
+  private let interfaces: [String]
+  private let gateways: [String]
+
+  public var isWiredEthernet: Bool { satisfied && usesEthernet }
+  public var isWiFiOnline: Bool { satisfied && usesWiFi }
 
   public init(_ path: NWPath) {
     satisfied = path.status == .satisfied
@@ -200,48 +205,19 @@ public struct PathSignature: Equatable, Sendable {
 }
 
 public enum CampusSearchResult: Equatable, Sendable {
-  case connected, absent, associationFailed
+  case connected, absent
   case failed(String)
-  case cancelled
-  public var shouldTryHotspot: Bool { self == .absent }
-}
 
-@MainActor
-public final class WiFiRecovery {
-  private var inFlightTask: Task<Void, Never>?
-  public var onResult: ((CampusSearchResult) -> Void)?
-  public var canRequest: Bool { inFlightTask == nil }
-
-  public init() {}
-  public func cancel() { inFlightTask?.cancel() }
-  public func waitUntilIdle() async { await inFlightTask?.value }
-
-  public func request(snapshot: EngineSnapshot, ownedHotspotSSID: String?) {
-    let current = snapshot.read()
-    guard canRequest,
-      current.networks.canSwitchToCampus(
-        permissionAuthorized: current.permissionAuthorized, ownedHotspotSSID: ownedHotspotSSID)
-    else { return }
-    let gen = current.generation
-    let stillNeeded: @Sendable () -> Bool = {
+  public static func searchAndJoin(
+    snapshot: EngineSnapshot, expectedGeneration: UInt64, ownedHotspotSSID: String?
+  ) async -> Self? {
+    func stillNeeded() -> Bool {
       let s = snapshot.read()
-      return !Task.isCancelled && s.generation == gen
+      return !Task.isCancelled && s.generation == expectedGeneration
         && s.networks.canSwitchToCampus(
           permissionAuthorized: s.permissionAuthorized, ownedHotspotSSID: ownedHotspotSSID)
     }
-    inFlightTask = Task { @MainActor [weak self] in
-      let result = await Self.connect(ownedHotspotSSID: ownedHotspotSSID, stillNeeded: stillNeeded)
-      guard let self else { return }
-      self.inFlightTask = nil
-      guard !Task.isCancelled, result == .connected || stillNeeded() else { return }
-      self.onResult?(result)
-    }
-  }
-
-  nonisolated private static func connect(
-    ownedHotspotSSID: String?, stillNeeded: @escaping @Sendable () -> Bool
-  ) async -> CampusSearchResult {
-    guard stillNeeded() else { return .cancelled }
+    guard stillNeeded() else { return nil }
     let interfaces = CWWiFiClient().interfaces() ?? []
     guard !interfaces.isEmpty else { return .failed("未找到 Wi-Fi 接口，请检查系统网络设置。") }
     let campusSSID = AppConstants.defaultCampusSSID
@@ -253,13 +229,13 @@ public final class WiFiRecovery {
     var campusVisible = false
     var scanFailed = false
     for iface in interfaces {
-      guard canProceed() else { return .cancelled }
+      guard canProceed() else { return nil }
       do {
         if !iface.powerOn() {
           try iface.setPower(true)
-          guard iface.powerOn() else { return .cancelled }
+          guard iface.powerOn() else { return nil }
         }
-        guard canProceed() else { return .cancelled }
+        guard canProceed() else { return nil }
         let matches = try iface.scanForNetworks(withSSID: campusSSIDData).filter {
           $0.ssid == campusSSID
         }
@@ -269,13 +245,13 @@ public final class WiFiRecovery {
         for net in matches.filter({ $0.supportsSecurity(.none) && !$0.ibss }).sorted(by: {
           $0.rssiValue > $1.rssiValue
         }) {
-          guard canProceed() else { return .cancelled }
+          guard canProceed() else { return nil }
           if (try? iface.associate(to: net, password: nil)) != nil { return .connected }
         }
       } catch { scanFailed = true }
     }
-    guard stillNeeded() else { return .cancelled }
-    if campusVisible { return .associationFailed }
+    guard stillNeeded() else { return nil }
+    if campusVisible { return .failed("已发现校园网，连接失败后将继续尝试") }
     if scanFailed { return .failed("扫描校园 Wi-Fi 失败；请检查系统 Wi-Fi 设置与定位权限。") }
     return .absent
   }
