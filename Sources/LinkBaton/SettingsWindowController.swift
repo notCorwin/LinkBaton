@@ -5,7 +5,6 @@ import SwiftUI
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model: AppModel
-    private var saving = false
     private var hasPositionedWindow = false
 
     init(model: AppModel) {
@@ -32,12 +31,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard let window else { return }
         let opening = window.contentView == nil
         if opening {
-            let view = SettingsView(draft: model.config) { [weak self] draft in
-                guard let self else { return .failure(AppError(message: "设置窗口已关闭。")) }
-                saving = true
-                defer { saving = false }
-                return await model.saveConfig(draft)
-            } cancel: { [weak window] in
+            let view = SettingsView(draft: model.config, save: model.saveConfig) { [weak window] in
                 window?.performClose(nil)
             }
             let host = NSHostingView(rootView: view)
@@ -56,7 +50,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool { !saving }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !model.isSavingConfig }
     func windowWillClose(_ notification: Notification) { window?.contentView = nil }
 }
 
@@ -67,12 +61,10 @@ private struct SettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlActiveState) private var activeState
-    @FocusState private var focus: Field?
+    @FocusState private var focus: CredentialField?
     @State private var showingPassword = false
     @State private var saving = false
     @State private var feedback: Result<String, AppError>?
-
-    private enum Field { case username, password }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -147,6 +139,7 @@ private struct SettingsView: View {
                 .accessibilityLabel("校园网密码")
                 .focused($focus, equals: .password)
                 .onSubmit(submit)
+                let toggleTitle = showingPassword ? "隐藏密码" : "显示密码"
                 Button {
                     showingPassword.toggle()
                     focus = .password
@@ -157,8 +150,8 @@ private struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help(showingPassword ? "隐藏密码" : "显示密码")
-                .accessibilityLabel(showingPassword ? "隐藏密码" : "显示密码")
+                .help(toggleTitle)
+                .accessibilityLabel(toggleTitle)
                 .disabled(draft.password.isEmpty && !showingPassword)
             }
             .frame(height: 47)
@@ -201,26 +194,21 @@ private struct SettingsView: View {
     }
 
     @ViewBuilder private var status: some View {
-        switch feedback {
-        case .success(let message):
-            Label { Text(message) } icon: {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        if let feedback {
+            let (text, icon, color): (String, String, Color) = switch feedback {
+            case .success(let message): (message, "checkmark.circle.fill", .green)
+            case .failure(let error): (error.message, "exclamationmark.circle.fill", .red)
             }
-        case .failure(let error):
-            Label { Text(error.message) } icon: {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
-            }
-        case nil:
-            EmptyView()
+            Label { Text(text) } icon: { Image(systemName: icon).foregroundStyle(color) }
         }
     }
 
     private func submit() {
         guard !saving else { return }
         showingPassword = false
-        if let message = draft.validationError() {
-            focus = draft.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .username : .password
-            feedback = .failure(AppError(message: message))
+        if case .failure(let error) = draft.validate() {
+            focus = error.field
+            feedback = .failure(AppError(message: error.message))
             return
         }
         focus = nil

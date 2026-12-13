@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 public enum AppConstants {
     public static let displayName = "LinkBaton"
@@ -16,16 +17,17 @@ public struct AppError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? { message }
 }
 
-public enum AuthPhase: String, Codable, Equatable, Sendable {
-    case idle = "", permission, outside, waitingIP = "waiting_ip", loggingIn = "login"
-    case online, retry, credentials, configError = "config_error"
-    public init(from decoder: Decoder) throws {
-        self = AuthPhase(rawValue: (try? decoder.singleValueContainer().decode(String.self)) ?? "") ?? .idle
-    }
+public enum CredentialField: Equatable, Sendable { case username, password }
+
+public struct CredentialError: Error, LocalizedError, Sendable, Equatable {
+    public let field: CredentialField
+    public var message: String { "账号或密码为空，请在设置中补充。" }
+    public var errorDescription: String? { message }
 }
 
 public struct AppConfig: Equatable, Sendable {
-    public var username, password: String
+    public var username: String
+    public var password: String
     public var launchAtLogin: Bool
     public static let `default` = AppConfig(username: "", password: "")
 
@@ -35,42 +37,38 @@ public struct AppConfig: Equatable, Sendable {
         self.launchAtLogin = launchAtLogin
     }
 
-    public func validationError() -> String? {
-        do {
-            _ = try CampusCredentials(config: self)
-            return nil
-        } catch {
-            return error.message
-        }
+    public func validate() -> Result<CampusCredentials, CredentialError> {
+        Result { () throws(CredentialError) in try CampusCredentials(config: self) }
+    }
+
+    var credentials: Result<CampusCredentials, AppError> {
+        validate().mapError { AppError(message: $0.message) }
     }
 }
 
-struct CampusCredentials: Sendable {
-    let username: String
-    let password: String
+public struct CampusCredentials: Equatable, Sendable {
+    public let username: String
+    public let password: String
 
-    init(config: AppConfig) throws(AppError) {
-        let username = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !username.isEmpty, !config.password.isEmpty else {
-            throw AppError(message: "账号或密码为空，请在设置中补充。")
-        }
-        self.username = username
+    public init(config: AppConfig) throws(CredentialError) {
+        let trimmed = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw CredentialError(field: .username) }
+        guard !config.password.isEmpty else { throw CredentialError(field: .password) }
+        username = trimmed
         password = config.password
     }
 }
 
 public struct AppPaths: Sendable {
-    public let data, legacyConfig, legacyState: URL
+    public let data: URL
+    public let legacyConfig: URL
 }
 
-public extension AppPaths {
-    init(fileManager: FileManager = .default) {
-        let home = fileManager.homeDirectoryForCurrentUser
-        let data = home.appendingPathComponent("Library/Application Support/csust-auto-login", isDirectory: true)
-        self.init(
-            data: data, legacyConfig: data.appendingPathComponent("config.json"),
-            legacyState: data.appendingPathComponent("state.json")
-        )
+extension AppPaths {
+    public init(fileManager: FileManager = .default) {
+        let data = fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/csust-auto-login", isDirectory: true)
+        self.init(data: data, legacyConfig: data.appendingPathComponent("config.json"))
     }
 }
 
@@ -81,17 +79,18 @@ public func ensurePrivateDirectory(_ url: URL) throws {
 
 public enum AppInstanceLockError: Error, LocalizedError, Equatable {
     case alreadyRunning, openFailed(String), lockFailed(String)
+
     public var errorDescription: String? {
         switch self {
         case .alreadyRunning: "\(AppConstants.displayName) 已经在运行。"
-        case .openFailed(let m): "无法打开运行锁：\(m)"
-        case .lockFailed(let m): "无法取得运行锁：\(m)"
+        case .openFailed(let message): "无法打开运行锁：\(message)"
+        case .lockFailed(let message): "无法取得运行锁：\(message)"
         }
     }
 }
 
-public final class AppInstanceLock: @unchecked Sendable {
-    public let descriptor: Int32
+public final class AppInstanceLock: Sendable {
+    let descriptor: Int32
 
     public init(path: URL) throws {
         for _ in 0..<3 {
@@ -99,87 +98,52 @@ public final class AppInstanceLock: @unchecked Sendable {
             guard fd >= 0 else { throw AppInstanceLockError.openFailed(String(cString: strerror(errno))) }
             var info = stat(), pathInfo = stat()
             guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
-                close(fd); throw AppInstanceLockError.lockFailed("运行锁文件类型或权限无效")
+                close(fd)
+                throw AppInstanceLockError.lockFailed("运行锁文件类型或权限无效")
             }
             if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-                let err = errno; close(fd)
-                throw (err == EWOULDBLOCK || err == EAGAIN) ? AppInstanceLockError.alreadyRunning : AppInstanceLockError.lockFailed(String(cString: strerror(err)))
+                let err = errno
+                close(fd)
+                throw (err == EWOULDBLOCK || err == EAGAIN)
+                    ? AppInstanceLockError.alreadyRunning
+                    : AppInstanceLockError.lockFailed(String(cString: strerror(err)))
             }
-            if lstat(path.path, &pathInfo) == 0, pathInfo.st_dev == info.st_dev, pathInfo.st_ino == info.st_ino { descriptor = fd; return }
+            if lstat(path.path, &pathInfo) == 0, pathInfo.st_dev == info.st_dev, pathInfo.st_ino == info.st_ino {
+                descriptor = fd
+                return
+            }
             close(fd)
         }
         throw AppInstanceLockError.lockFailed("运行锁状态不稳定")
     }
 
-    deinit { _ = flock(descriptor, LOCK_UN); close(descriptor) }
+    deinit {
+        _ = flock(descriptor, LOCK_UN)
+        close(descriptor)
+    }
 }
 
-public final class EngineSnapshot: @unchecked Sendable {
-    private let lock = NSLock()
-    private var networks: [WiFiNetwork] = [], permissionAuthorized = false, generation: UInt64 = 0
+public final class EngineSnapshot: Sendable {
+    public struct State: Sendable {
+        public let networks: [WiFiNetwork]
+        public let permissionAuthorized: Bool
+        public let generation: UInt64
+    }
+
+    private let state = Mutex(State(networks: [], permissionAuthorized: false, generation: 0))
+
     public init() {}
 
     public func update(networks: [WiFiNetwork], permissionAuthorized: Bool, pathChanged: Bool = false) {
-        lock.withLock {
-            if pathChanged || self.networks != networks || self.permissionAuthorized != permissionAuthorized {
-                generation &+= 1
-            }
-            self.networks = networks
-            self.permissionAuthorized = permissionAuthorized
+        state.withLock { current in
+            let changed = pathChanged || current.networks != networks || current.permissionAuthorized != permissionAuthorized
+            current = State(
+                networks: networks,
+                permissionAuthorized: permissionAuthorized,
+                generation: changed ? current.generation &+ 1 : current.generation
+            )
         }
     }
-    public func invalidateNetwork() { lock.withLock { generation &+= 1 } }
-    public func read() -> (networks: [WiFiNetwork], permissionAuthorized: Bool, generation: UInt64) {
-        lock.withLock { (networks, permissionAuthorized, generation) }
-    }
+
+    public func read() -> State { state.withLock { $0 } }
 }
-
-public struct AppState: Codable, Equatable, Sendable {
-    public var phase: AuthPhase = .idle, detail = "", network = "", route = ""
-    public var checkedAt: Int64 = 0, lastSuccess: Int64?
-    public var checking = false
-    public var attempt: UInt32 = 0
-
-    private enum CodingKeys: String, CodingKey {
-        case phase, detail, network, route, checking, attempt
-        case checkedAt = "checked_at", lastSuccess = "last_success"
-    }
-
-    public init() {}
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        phase = try c.decodeIfPresent(AuthPhase.self, forKey: .phase) ?? .idle
-        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
-        network = try c.decodeIfPresent(String.self, forKey: .network) ?? ""
-        route = try c.decodeIfPresent(String.self, forKey: .route) ?? ""
-        checkedAt = try c.decodeIfPresent(Int64.self, forKey: .checkedAt) ?? 0
-        checking = try c.decodeIfPresent(Bool.self, forKey: .checking) ?? false
-        lastSuccess = try c.decodeIfPresent(Int64.self, forKey: .lastSuccess)
-        attempt = try c.decodeIfPresent(UInt32.self, forKey: .attempt) ?? 0
-    }
-
-    @discardableResult
-    public mutating func transition(phase: AuthPhase, detail: String, now: Int64) -> Bool {
-        let changed = self.phase != phase || self.detail != detail
-        self.phase = phase
-        self.detail = detail
-        if changed || checking || phase == .online { checkedAt = now }
-        if phase == .online { lastSuccess = now }
-        return changed
-    }
-}
-
-enum AuthRoute: String, CaseIterable, Sendable {
-    case direct, system
-
-    var label: String {
-        switch self {
-        case .direct: "直连"
-        case .system: "系统代理"
-        }
-    }
-}
-
-public func routeLabel(_ route: String) -> String { AuthRoute(rawValue: route)?.label ?? "尚未选择" }
-public func routeNames() -> [String] { AuthRoute.allCases.map(\.rawValue) }

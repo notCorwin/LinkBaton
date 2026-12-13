@@ -2,8 +2,8 @@ import AppKit
 import CoreLocation
 import Foundation
 import HotspotCore
-import Network
 import LinkBatonCore
+import Network
 import ServiceManagement
 import SystemConfiguration
 
@@ -11,55 +11,69 @@ import SystemConfiguration
 final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = AppModel()
 
-    private(set) var config: AppConfig
-    private var state = AppState()
-    private var networks: [WiFiNetwork] = []
+    private enum Lifecycle {
+        case stopped, sleeping, running(PathSignature?)
+        var isActive: Bool { if case .stopped = self { false } else { true } }
+        var isRunning: Bool { if case .running = self { true } else { false } }
+        var path: PathSignature? { if case .running(let path) = self { path } else { nil } }
+    }
 
-    private let store = AppStore(), locationManager = CLLocationManager()
-    private let wifiMonitor = WiFiMonitor(), wifiRecovery = WiFiRecovery(), wifiControlLock = WiFiControlLock()
+    private enum Trigger { case network, pathChanged, campusAppeared, credentials, timeout }
+
+    private let store = AppStore()
+    private let locationManager = CLLocationManager()
+    private let wifiMonitor = WiFiMonitor()
+    private let wifiRecovery = WiFiRecovery()
+    private let wifiControlLock = WiFiControlLock()
     private let hotspot = HotspotController(
         discovery: RemoteHotspotDiscovery(),
         joiner: WiFiJoiner(retryDelay: .zero, powerSettleDelay: .zero)
     )
     private let engineSnapshot = EngineSnapshot()
     private let pathQueue = DispatchQueue(label: "com.nowaywastaken.linkbaton.path")
-    private var pathMonitor: NWPathMonitor?, pathMonitorGeneration: UInt64 = 0
 
-    private var ownsWiFiControl = false, networkSleeping = false
-    private var ownedHotspotSSID: String?, ownedHotspotBSSID: String?
-    private var lastPathSignature: PathSignature?
-    private var campusSearchTask: Task<Void, Never>?
-    private var addressMonitor: SCDynamicStore?
-    private var networkTimeout: Timer?
-    private var started = false
+    private var lifecycle: Lifecycle = .stopped
+    private var networks: [WiFiNetwork] = []
+    private var authUpdate: (state: AuthState, context: AutoLoginEngine.UpdateContext)?
+    private var ownedHotspot: HotspotIdentity?
+    private var ownsWiFiControl = false
     private var wifiRecoveryDetail = ""
-    private var authStateContext: AutoLoginEngine.UpdateContext?
+    private var pathMonitor: NWPathMonitor?
+    private var addressMonitor: SCDynamicStore?
+    private var campusSearchTask: Task<Void, Never>?
+    private var networkTimeout: Task<Void, Never>?
     private var configSaveTask: Task<Void, Error>?
 
     private lazy var engine = AutoLoginEngine(store: store, snapshot: engineSnapshot, onUpdate: { [weak self] state, context in
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.started, !self.networkSleeping,
+            guard let self, self.lifecycle.isRunning,
                   context.isCurrent(snapshot: self.engineSnapshot, store: self.store) else { return }
-            self.state = state
-            self.authStateContext = context
-            if selectNetwork(self.networks) != nil { self.updateNetworkTimeout() }
+            self.authUpdate = (state, context)
+            if self.onCampus { self.updateNetworkTimeout() }
         }
     })
 
+    var config: AppConfig { store.settings }
+    var isSavingConfig: Bool { configSaveTask != nil }
+
     private var isLocationAuthorized: Bool { locationManager.authorizationStatus == .authorized }
-    private var isWiredEthernet: Bool { lastPathSignature?.satisfied == true && lastPathSignature?.usesEthernet == true }
-    private var activeHotspotSSID: String? { verifiedHotspotSSID(ownedHotspotSSID, bssid: ownedHotspotBSSID, networks: networks) }
-    private var hasCurrentAuthState: Bool { authStateContext?.isCurrent(snapshot: engineSnapshot, store: store) == true }
+    private var isWiredEthernet: Bool { lifecycle.path?.satisfied == true && lifecycle.path?.usesEthernet == true }
+    private var onCampus: Bool { networks.campusNetwork != nil }
+    private var canManageWiFi: Bool { lifecycle.path != nil && !isWiredEthernet && isLocationAuthorized }
+    private var activeHotspotSSID: String? { networks.verifiedHotspot(ownedHotspot) }
+    private var mayReplaceWithCampus: Bool { networks.canSwitchToCampus(permissionAuthorized: isLocationAuthorized, ownedHotspotSSID: activeHotspotSSID) }
+    private var currentAuthState: AuthState? {
+        authUpdate.flatMap { $0.context.isCurrent(snapshot: engineSnapshot, store: store) ? $0.state : nil }
+    }
 
     override private init() {
-        self.config = store.settings
         super.init()
         locationManager.delegate = self
     }
 
     func start() {
-        guard !started else { return }
-        started = true
+        guard case .stopped = lifecycle else { return }
+        lifecycle = .running(nil)
         if let launchIssue = syncLaunchAtLogin(enabled: config.launchAtLogin) { NSLog("%@", launchIssue) }
 
         hotspot.changed = { [weak self] in
@@ -67,7 +81,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             switch self.hotspot.phase {
             case .confirming:
                 // The address notification may have arrived before the join completed.
-                Task { @MainActor [weak self] in self?.requestCheck() }
+                self.scheduleCheck()
             case .retrying:
                 // HotspotCore publishes this before scheduling its exponential retry.
                 // Each new round must first confirm that campus Wi-Fi is still absent.
@@ -77,36 +91,37 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             }
         }
         wifiRecovery.onResult = { [weak self] result in
-            guard let self, self.started, !self.networkSleeping else { return }
+            guard let self, self.lifecycle.isRunning else { return }
             self.refreshNetworks()
             defer { self.updateNetworkTimeout() }
-            if selectNetwork(self.networks) != nil {
+            if self.onCampus {
                 Task { await self.engine.request() }
                 return
             }
             guard self.canManageWiFi, self.campusSearchTask == nil else { return }
-            if result.shouldTryHotspot {
-                self.startHotspotIfAllowed()
-            } else if result == .associationFailed {
+            switch result {
+            case .absent:
+                if self.ownsWiFiControl, self.activeHotspotSSID == nil, self.mayReplaceWithCampus {
+                    if !self.hotspot.enabled { self.hotspot.setEnabled(true) }
+                    self.hotspot.networkAvailable(false)
+                }
+            case .associationFailed:
                 self.wifiRecoveryDetail = "已发现校园网，连接失败后将继续尝试"
-            } else if case .failed(let message) = result {
+            case .failed(let message):
                 self.wifiRecoveryDetail = message
+            case .connected, .cancelled:
+                break
             }
         }
-        wifiMonitor.onChange = { [weak self] in Task { @MainActor [weak self] in self?.requestCheck() } }
-        wifiMonitor.onPowerChange = { [weak self] in
-            Task { @MainActor [weak self] in self?.requestCheck(.pathChanged) }
-        }
-        wifiMonitor.onCampusAppeared = { [weak self] in
-            Task { @MainActor [weak self] in self?.requestCheck(.campusAppeared) }
-        }
+        wifiMonitor.onChange = { [weak self] in self?.scheduleCheck() }
+        wifiMonitor.onPowerChange = { [weak self] in self?.scheduleCheck(.pathChanged) }
+        wifiMonitor.onCampusAppeared = { [weak self] in self?.scheduleCheck(.campusAppeared) }
         wifiMonitor.start()
         startAddressMonitoring()
 
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(networkWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         nc.addObserver(self, selector: #selector(networkDidWake), name: NSWorkspace.didWakeNotification, object: nil)
-
         startPathMonitoring()
 
         if locationManager.authorizationStatus == .notDetermined {
@@ -119,15 +134,14 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func stop() async {
-        guard started else { return }
-        started = false
-        networkTimeout?.invalidate()
+        guard lifecycle.isActive else { return }
+        lifecycle = .stopped
+        pauseNetworking()
         if let addressMonitor { SCDynamicStoreSetDispatchQueue(addressMonitor, nil) }
         addressMonitor = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        stopPathMonitoring(); wifiRecovery.cancel(); campusSearchTask?.cancel()
-        hotspot.setEnabled(false); wifiMonitor.stop()
-        engineSnapshot.update(networks: [], permissionAuthorized: isLocationAuthorized, pathChanged: true)
+        hotspot.setEnabled(false)
+        wifiMonitor.stop()
         await engine.stop()
         if ownsWiFiControl {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -136,11 +150,30 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
                 let timeout = Task { @MainActor in guard (try? await Task.sleep(for: .seconds(5))) != nil else { return }; NSLog("等待 Wi-Fi 控制器空闲超时，强制继续退出。"); finish() }
                 Task { @MainActor in await hotspot.waitUntilIdle(); await wifiRecovery.waitUntilIdle(); timeout.cancel(); finish() }
             }
-            wifiControlLock.release(); ownsWiFiControl = false
+            wifiControlLock.release()
+            ownsWiFiControl = false
         }
         // Let an in-flight Keychain and preferences write finish before the process exits.
         _ = await configSaveTask?.result
     }
+
+    private nonisolated func scheduleCheck(_ trigger: Trigger = .network) {
+        Task { @MainActor [weak self] in self?.requestCheck(trigger) }
+    }
+
+    private func pauseNetworking() {
+        networkTimeout?.cancel()
+        networkTimeout = nil
+        campusSearchTask?.cancel()
+        campusSearchTask = nil
+        wifiRecovery.cancel()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        engineSnapshot.update(networks: [], permissionAuthorized: isLocationAuthorized, pathChanged: true)
+    }
+
+    private func disableHotspot() { if hotspot.enabled { hotspot.setEnabled(false) } }
+    private func stopRecovery() { wifiRecovery.cancel(); disableHotspot() }
 
     private func startAddressMonitoring() {
         // DHCP may complete without a change to the default route.
@@ -156,152 +189,119 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     private func startPathMonitoring() {
         let monitor = NWPathMonitor()
-        let generation = pathMonitorGeneration
+        let token = ObjectIdentifier(monitor)
         monitor.pathUpdateHandler = { [weak self] path in
             let signature = PathSignature(path)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.started, !self.networkSleeping, self.pathMonitorGeneration == generation else { return }
-                let pathChanged = self.lastPathSignature != signature
-                self.lastPathSignature = signature
-                self.requestCheck(pathChanged ? .pathChanged : .network)
+                guard let self, case .running(let previous) = self.lifecycle,
+                      self.pathMonitor.map(ObjectIdentifier.init) == token else { return }
+                self.lifecycle = .running(signature)
+                self.requestCheck(previous != signature ? .pathChanged : .network)
             }
         }
         pathMonitor = monitor
         monitor.start(queue: pathQueue)
     }
 
-    private func stopPathMonitoring() {
-        pathMonitorGeneration &+= 1
-        pathMonitor?.cancel()
-        pathMonitor = nil
-        lastPathSignature = nil
-    }
-
-    private var canManageWiFi: Bool {
-        started && !networkSleeping && lastPathSignature != nil && !isWiredEthernet && isLocationAuthorized
-    }
-
-    private func clearOwnedHotspot() {
-        ownedHotspotSSID = nil
-        ownedHotspotBSSID = nil
-    }
-
-    private enum Trigger { case network, pathChanged, campusAppeared, credentials, timeout }
-
     private func requestCheck(_ trigger: Trigger = .network) {
-        guard started, !networkSleeping, lastPathSignature != nil else { return }
+        guard lifecycle.path != nil else { return }
         let previous = engineSnapshot.read().generation
         refreshNetworks(pathChanged: trigger == .pathChanged)
         let changed = engineSnapshot.read().generation != previous
         guard changed || trigger != .network else { return }
 
-        if trigger == .campusAppeared && !changed && selectNetwork(networks) != nil { return }
-        networkTimeout?.invalidate()
+        if trigger == .campusAppeared && !changed && onCampus { return }
+        networkTimeout?.cancel()
+        networkTimeout = nil
         recoverWiFiIfNeeded(campusAppeared: trigger == .campusAppeared)
         if changed || trigger == .credentials || trigger == .timeout {
-            Task {
-                if trigger == .credentials { await engine.checkNow() }
-                else { await engine.request() }
-            }
+            Task { trigger == .credentials ? await engine.checkNow() : await engine.request() }
         }
-        if selectNetwork(networks) == nil { updateNetworkTimeout() }
+        if !onCampus { updateNetworkTimeout() }
     }
 
     // A silent portal expiry or a missing scan event must not stop automatic recovery.
     // No timeout gates an event or runs on an unrelated Wi-Fi network.
     private func updateNetworkTimeout() {
-        networkTimeout?.invalidate()
-        if selectNetwork(networks) != nil {
-            guard hasCurrentAuthState, !state.checking, state.phase != .configError else { return }
+        networkTimeout?.cancel()
+        let shouldArm = if onCampus {
+            currentAuthState?.allowsTimeout == true
         } else {
-            guard canManageWiFi, campusSearchTask == nil, wifiRecovery.canRequest,
-                  hotspot.enabled || maySelectCampus(networks: networks, permissionAuthorized: true, ownedHotspotSSID: activeHotspotSSID)
-            else { return }
+            canManageWiFi && campusSearchTask == nil && wifiRecovery.canRequest && (hotspot.enabled || mayReplaceWithCampus)
         }
-        let timer = Timer(timeInterval: 15, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.requestCheck(.timeout) }
+        guard shouldArm else {
+            networkTimeout = nil
+            return
         }
-        networkTimeout = timer
-        RunLoop.main.add(timer, forMode: .common)
+        networkTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled else { return }
+            self?.requestCheck(.timeout)
+        }
     }
 
     private func acquireWiFiControlIfNeeded() -> Bool {
         if ownsWiFiControl { return true }
         do {
             guard try wifiControlLock.tryAcquire() else {
-                wifiRecoveryDetail = "其他应用正在控制 Wi‑Fi；请暂停 Sequoia Hotspot 后重试。"; return false
+                wifiRecoveryDetail = "其他应用正在控制 Wi‑Fi；请暂停 Sequoia Hotspot 后重试。"
+                return false
             }
-            ownsWiFiControl = true; wifiRecoveryDetail = ""; return true
+            ownsWiFiControl = true
+            wifiRecoveryDetail = ""
+            return true
         } catch {
-            wifiRecoveryDetail = "无法获取 Wi‑Fi 控制权；请检查应用权限后重试。"; return false
+            wifiRecoveryDetail = "无法获取 Wi‑Fi 控制权；请检查应用权限后重试。"
+            return false
         }
-    }
-
-    private func startHotspotIfAllowed() {
-        guard canManageWiFi, ownsWiFiControl, activeHotspotSSID == nil,
-              maySelectCampus(networks: networks, permissionAuthorized: isLocationAuthorized, ownedHotspotSSID: nil) else { return }
-        if !hotspot.enabled { hotspot.setEnabled(true) }
-        hotspot.networkAvailable(false)
     }
 
     private func recoverWiFiIfNeeded(campusAppeared: Bool) {
-        guard canManageWiFi, selectNetwork(networks) == nil else {
-            wifiRecovery.cancel()
-            if hotspot.enabled { hotspot.setEnabled(false) }
+        guard canManageWiFi, !onCampus else {
+            stopRecovery()
             return
         }
-        if hotspot.busy {
-            let linked = networks.filter { $0.ssid != nil || $0.bssid != nil || $0.ip != nil }
-            if linked.isEmpty {
-                if !campusAppeared { return }
-            } else if linked.allSatisfy({ $0.ssid != nil && $0.ssid == hotspot.requestedSSID }) {
-                // Confirm ownership before replacing an already associated hotspot.
-                return
-            }
+        if hotspot.busy, networks.isAwaitingHotspot(requestedSSID: hotspot.requestedSSID, campusAppeared: campusAppeared) {
+            return
         }
-        guard maySelectCampus(networks: networks, permissionAuthorized: true, ownedHotspotSSID: activeHotspotSSID) else {
-            wifiRecovery.cancel()
-            if hotspot.enabled { hotspot.setEnabled(false) }
-            if networks.contains(where: { $0.ssid != nil }) { clearOwnedHotspot() }
+        guard mayReplaceWithCampus else {
+            stopRecovery()
+            if networks.firstSSID != nil { ownedHotspot = nil }
             return
         }
         guard campusSearchTask == nil, acquireWiFiControlIfNeeded() else { return }
         wifiRecoveryDetail = ""
-        if hotspot.enabled { hotspot.setEnabled(false) }
+        disableHotspot()
         campusSearchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.hotspot.waitUntilIdle()
             // A changed path invalidates an ongoing scan. Use the latest snapshot once it exits.
             await self.wifiRecovery.waitUntilIdle()
             self.campusSearchTask = nil
-            let verified = self.activeHotspotSSID
-            guard !Task.isCancelled, self.canManageWiFi,
-                  maySelectCampus(networks: self.networks, permissionAuthorized: self.isLocationAuthorized, ownedHotspotSSID: verified) else { return }
-            self.wifiRecovery.request(snapshot: self.engineSnapshot, ownedHotspotSSID: verified)
+            guard !Task.isCancelled, self.canManageWiFi, self.mayReplaceWithCampus else { return }
+            self.wifiRecovery.request(snapshot: self.engineSnapshot, ownedHotspotSSID: self.activeHotspotSSID)
         }
     }
 
     @objc private func networkWillSleep() {
-        guard started, !networkSleeping else { return }
-        networkSleeping = true
-        networkTimeout?.invalidate()
-        wifiRecovery.cancel()
+        guard lifecycle.isRunning else { return }
+        lifecycle = .sleeping
+        pauseNetworking()
         hotspot.suspend()
         hotspot.setEnabled(false)
-        stopPathMonitoring()
-        engineSnapshot.update(networks: [], permissionAuthorized: isLocationAuthorized, pathChanged: true)
         Task { await engine.request() }
     }
 
     @objc private func networkDidWake() {
-        guard started, networkSleeping else { return }
-        networkSleeping = false
+        guard case .sleeping = lifecycle else { return }
+        lifecycle = .running(nil)
         startPathMonitoring()
     }
 
     func saveConfig(_ newConfig: AppConfig) async -> Result<String, AppError> {
-        guard started else { return .failure(AppError(message: "应用正在退出，请重新打开后保存。")) }
+        guard lifecycle.isActive else { return .failure(AppError(message: "应用正在退出，请重新打开后保存。")) }
         guard configSaveTask == nil else { return .failure(AppError(message: "设置正在保存，请稍后重试。")) }
+        let previous = store.settings
         let store = self.store
         let task = Task.detached(priority: .userInitiated) { try store.saveConfig(newConfig) }
         configSaveTask = task
@@ -316,9 +316,8 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             return .failure(AppError(message: "无法保存设置，请重新打开应用后重试。"))
         }
 
-        let credentialsChanged = newConfig.username != config.username || newConfig.password != config.password
-        config = newConfig
-        guard started else { return .success("设置已保存。") }
+        let credentialsChanged = newConfig.username != previous.username || newConfig.password != previous.password
+        guard lifecycle.isActive else { return .success("设置已保存。") }
         if credentialsChanged { requestCheck(.credentials) }
         if let launchIssue = syncLaunchAtLogin(enabled: newConfig.launchAtLogin) {
             return .failure(AppError(message: "设置已保存。\(launchIssue)"))
@@ -327,36 +326,28 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     var status: String {
-        if networkSleeping { return "系统休眠中" }
+        if case .sleeping = lifecycle { return "系统休眠中" }
         guard isLocationAuthorized else { return "请在系统设置中允许定位，以识别校园网" }
-        guard lastPathSignature != nil else { return "正在读取网络状态…" }
-        if selectNetwork(networks) != nil {
-            guard hasCurrentAuthState else { return "正在检查校园网…" }
-            switch state.phase {
-            case .online: return "校园网已登录"
-            case .retry: return "校园网认证暂未成功，将自动重试"
-            default: return state.detail
-            }
-        }
+        guard lifecycle.path != nil else { return "正在读取网络状态…" }
+        if onCampus { return currentAuthState?.statusText ?? "正在检查校园网…" }
         if isWiredEthernet { return "正在使用有线网络" }
         if let name = activeHotspotSSID { return "个人热点 · \(name)" }
         if hotspot.enabled { return hotspot.status }
-        if let name = networks.compactMap(\.ssid).first { return "Wi-Fi · \(name)" }
+        if let name = networks.firstSSID { return "Wi-Fi · \(name)" }
         return wifiRecoveryDetail.isEmpty ? "正在等待校园网…" : wifiRecoveryDetail
     }
 
     private func refreshNetworks(pathChanged: Bool = false) {
-        let refreshed = wifiMonitor.networks()
+        networks = wifiMonitor.networks()
         if let pending = hotspot.requestedSSID, hotspot.enabled,
-           let connected = refreshed.first(where: { $0.ssid == pending && $0.ip != nil && $0.bssid != nil }),
-           lastPathSignature?.satisfied == true, lastPathSignature?.usesWiFi == true {
-            ownedHotspotSSID = pending; ownedHotspotBSSID = connected.bssid
+           let bssid = networks.first(where: { $0.ssid == pending && $0.ip != nil && $0.bssid != nil })?.bssid,
+           lifecycle.path?.satisfied == true, lifecycle.path?.usesWiFi == true {
+            ownedHotspot = HotspotIdentity(ssid: pending, bssid: bssid)
             hotspot.networkAvailable(true)
         }
-        networks = refreshed
-        if selectNetwork(networks) != nil {
-            clearOwnedHotspot()
-            if hotspot.enabled { hotspot.setEnabled(false) }
+        if onCampus {
+            ownedHotspot = nil
+            disableHotspot()
         }
         engineSnapshot.update(networks: networks, permissionAuthorized: isLocationAuthorized, pathChanged: pathChanged)
     }
@@ -370,20 +361,18 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             if enabled {
                 if status == .enabled { return nil }
                 if status != .requiresApproval { try service.register() }
-                switch service.status {
-                case .enabled: return nil
-                case .requiresApproval: return "请在\(settingsHint)中允许本应用自动启动。"
-                default: return updateIssue
+                return switch service.status {
+                case .enabled: nil
+                case .requiresApproval: "请在\(settingsHint)中允许本应用自动启动。"
+                default: updateIssue
                 }
             }
             if status == .enabled || status == .requiresApproval { try service.unregister() }
+            return nil
         } catch {
             return updateIssue
         }
-        return nil
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        requestCheck()
-    }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { requestCheck() }
 }

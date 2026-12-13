@@ -56,11 +56,3 @@ public final class KeychainSecretStore: SecretStore, Sendable {
         }
     }
 }
-
-final class InMemorySecretStore: SecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var password: String?
-    init(password: String? = nil) { self.password = password }
-    func loadPassword() throws -> String? { lock.withLock { password } }
-    func savePassword(_ password: String) throws { lock.withLock { self.password = password } }
-}
