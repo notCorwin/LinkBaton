@@ -54,6 +54,42 @@ struct PassiveConnectivityTests {
         #expect(monitor.observe([3: connected(4)], at: start + .seconds(7)) == .responding)
     }
 
+    @Test("Partial failures and stale warnings cannot justify switching to a hotspot")
+    func outageEvidence() {
+        var monitor = TrafficEvidence()
+        _ = monitor.observe([:], at: start)
+        #expect(!monitor.hasOutageEvidence)
+        let failed: [UInt64: TCPConnection] = [1: timeout(1), 2: timeout(2)]
+        #expect(monitor.observe(failed, at: start + .seconds(1)) == .stalled)
+        #expect(monitor.hasOutageEvidence)
+        #expect(monitor.observe([:], at: start + .seconds(17)) == .stalled)
+        #expect(!monitor.hasOutageEvidence)
+
+        var mixed = failed
+        mixed[3] = connected()
+        #expect(monitor.observe(mixed, at: start + .seconds(18)) == .stalled)
+        #expect(!monitor.hasOutageEvidence)
+        #expect(monitor.observe(failed, at: start + .seconds(19)) == .stalled)
+        #expect(!monitor.hasOutageEvidence)
+        #expect(monitor.observe(nil, at: start + .seconds(20)) == .unknown)
+        #expect(!monitor.hasOutageEvidence)
+    }
+
+    @Test("Several blocked requests to one destination cannot trigger hotspot fallback")
+    func waitingPeers() {
+        var monitor = TrafficEvidence()
+        var first = timeout(1)
+        first.awaitingReply = true
+        var second = timeout(2)
+        second.awaitingReply = true
+        _ = monitor.observe([1: first, 2: first], at: start)
+        #expect(monitor.observe([1: first, 2: first], at: start + .seconds(5)) == .stalled)
+        #expect(!monitor.hasOutageEvidence)
+        _ = monitor.observe([1: first, 3: second], at: start + .seconds(6))
+        _ = monitor.observe([1: first, 3: second], at: start + .seconds(10))
+        #expect(monitor.hasOutageEvidence)
+    }
+
     @Test("A matching reply clears the failure on its own destination")
     func matchedRecovery() {
         var monitor = TrafficEvidence()

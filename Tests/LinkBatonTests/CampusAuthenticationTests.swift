@@ -80,7 +80,7 @@ struct CampusAuthenticationTests {
         #expect(!auth.state.credentialsBlocked && auth.state.attempt == 0)
     }
 
-    @Test("Hotspot fallback begins after the third retry for the same campus network")
+    @Test("The third failed attempt satisfies only the authentication condition for fallback")
     func retryExhaustion() throws {
         let now = ContinuousClock.now
         var auth = CampusAuthentication(state: AppState())
@@ -99,6 +99,53 @@ struct CampusAuthenticationTests {
             interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "bb", ip: "10.183.0.3"
         )
         #expect(!auth.state.warrantsHotspotFallback(on: otherCampus))
+    }
+
+    @Test("Authentication errors alone never replace campus Wi-Fi")
+    func fallbackRequiresOutage() {
+        let now = ContinuousClock.now
+        for phase in [AuthPhase.retry, .credentials, .configError] {
+            var state = AppState()
+            state.phase = phase
+            state.network = campus.key
+            state.attempt = 3
+            var fallback = CampusFallback()
+            #expect(!fallback.shouldReplaceCampus(campus, state: state, now: now))
+            fallback.observeOutage(true, now: now)
+            #expect(!fallback.shouldReplaceCampus(campus, state: state, now: now + .seconds(9)))
+            let later = now + .seconds(10)
+            #expect(fallback.shouldReplaceCampus(campus, state: state, now: later))
+            #expect(!fallback.shouldReplaceCampus(campus, state: nil, now: later))
+            state.checking = true
+            #expect(!fallback.shouldReplaceCampus(campus, state: state, now: later))
+            state.checking = false
+            fallback.begin(now: later)
+            fallback.observeOutage(false, now: later)
+            #expect(fallback.until == nil)
+            #expect(!fallback.shouldReplaceCampus(campus, state: state, now: later))
+        }
+    }
+
+    @Test("Returning to campus during cooldown cancels fallback before DHCP completes")
+    func campusRejoinedDuringCooldown() {
+        let now = ContinuousClock.now
+        var fallback = CampusFallback()
+        fallback.observeOutage(true, now: now)
+        fallback.begin(now: now + .seconds(10))
+        fallback.networkChanged(onCampus: false)
+        #expect(fallback.until == now + .seconds(130))
+        fallback.networkChanged(onCampus: true)
+        #expect(fallback.until == nil)
+        let waiting = WiFiNetwork(interfaceName: "en0", ssid: campus.ssid, bssid: campus.bssid, ip: nil)
+        var state = AppState()
+        state.network = waiting.key
+        state.phase = .retry
+        state.attempt = 3
+        fallback.observeOutage(true, now: now + .seconds(20))
+        #expect(!fallback.shouldReplaceCampus(waiting, state: state, now: now + .seconds(35)))
+        fallback.networkChanged(onCampus: true)
+        state.network = campus.key
+        #expect(!fallback.shouldReplaceCampus(campus, state: state, now: now + .seconds(36)))
     }
 
     private func attempt(from next: CampusAuthentication.NextAttempt) -> CampusAuthentication.Attempt? {

@@ -11,7 +11,12 @@ public actor PassiveConnectivity {
     public init() {}
 
     public func sample() -> Status {
-        evidence.observe(TCPConnection.snapshot(), udp: UDPConnection.snapshot(), at: .now)
+        sampleWithOutageEvidence().status
+    }
+
+    public func sampleWithOutageEvidence() -> (status: Status, outage: Bool) {
+        let status = evidence.observe(TCPConnection.snapshot(), udp: UDPConnection.snapshot(), at: .now)
+        return (status, evidence.hasOutageEvidence)
     }
 }
 
@@ -22,6 +27,7 @@ struct TrafficEvidence {
     private var failures: [Int: ContinuousClock.Instant] = [:]
     private var lastResponse: ContinuousClock.Instant?
     private var stalled = false
+    private(set) var hasOutageEvidence = false
 
     mutating func observe(_ connections: [UInt64: TCPConnection]?, udp: [UInt64: UDPConnection]? = nil,
                           at now: ContinuousClock.Instant) -> PassiveConnectivity.Status {
@@ -49,11 +55,16 @@ struct TrafficEvidence {
 
         // A local proxy may multiplex all destinations through one public address.
         // Track requests still awaiting their first reply independently of that address.
-        let waiting = waitingSince.values.filter { now - $0 >= .seconds(3) }
-        if stalled || waiting.count >= 2 || waiting.contains(where: { now - $0 >= .seconds(6) }) {
+        let waiting = waitingSince.filter { now - $0.value >= .seconds(3) }
+        // The menu can flag partial failures. Switching networks requires fresh failures
+        // and no recent public replies, even when the displayed warning is still latched.
+        let recentReply = lastResponse.map { now - $0 < .seconds(30) } ?? false
+        let waitingPeers = Set(waiting.keys.compactMap { connections?[$0]?.peer })
+        hasOutageEvidence = !recentReply && waitingPeers.union(failures.keys).count >= 2
+        if stalled || hasOutageEvidence || waiting.count >= 2 || waiting.values.contains(where: { now - $0 >= .seconds(6) }) {
             return .stalled
         }
-        if let lastResponse, now - lastResponse < .seconds(30) { return .responding }
+        if recentReply { return .responding }
         return .unknown
     }
 
@@ -138,7 +149,7 @@ struct TCPConnection: Sendable {
                 (tcp.t_state == TCPS_ESTABLISHED && sent > 1 && received <= 1))
             // Only stalled client requests are relevant on loopback. A successful local
             // handshake or a proxy error page must never certify Internet connectivity.
-            guard let peer = socket.publicPeer ?? (proxy && waiting ? socket.inp_gencnt.hashValue : nil) else { continue }
+            guard let peer = socket.publicPeer ?? (proxy && waiting ? port.hashValue : nil) else { continue }
             connections[socket.inp_gencnt] = TCPConnection(
                 peer: peer, handshakeComplete: tcp.t_state != TCPS_SYN_SENT && (!web || received > 1),
                 received: tcp.rcv_nxt, backoff: tcp.t_rxtshift, awaitingReply: waiting

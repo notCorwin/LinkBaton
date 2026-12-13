@@ -177,6 +177,41 @@ public func shouldPauseCampusSearchForHotspot(enabled: Bool, phase: HotspotPhase
 }
 
 public func fallbackCooldownSeconds(consecutiveFallbacks: Int) -> Int { min(120 * (1 << min(max(0, consecutiveFallbacks - 1), 3)), 600) }
+
+public struct CampusFallback {
+    private var outageSince: ContinuousClock.Instant?
+    private var consecutiveFallbacks = 0
+    public private(set) var until: ContinuousClock.Instant?
+
+    public init() {}
+
+    public mutating func begin(now: ContinuousClock.Instant = .now) {
+        consecutiveFallbacks += 1
+        until = now + .seconds(fallbackCooldownSeconds(consecutiveFallbacks: consecutiveFallbacks))
+    }
+
+    public mutating func networkChanged(onCampus: Bool) {
+        outageSince = nil
+        // Cooldown delays scanning from a hotspot. It cannot override a new campus connection.
+        if onCampus { until = nil }
+    }
+
+    public mutating func observeOutage(_ outage: Bool, now: ContinuousClock.Instant = .now) {
+        outageSince = outage ? (outageSince ?? now) : nil
+        if !outage { until = nil }
+    }
+
+    public mutating func expire(now: ContinuousClock.Instant = .now) {
+        if let until, now >= until { self.until = nil }
+    }
+
+    public func shouldReplaceCampus(_ campus: WiFiNetwork, state: AppState?, now: ContinuousClock.Instant = .now) -> Bool {
+        guard let outageSince, now - outageSince >= .seconds(10),
+              campus.ssid == AppConstants.defaultCampusSSID, campus.usableAddress != nil, let state else { return false }
+        return shouldFallbackForAuthentication(state, campus: campus)
+    }
+}
+
 public func campusCandidateEligible(rssi: Int, replacingHotspot: Bool) -> Bool { !replacingHotspot || rssi >= -72 }
 public func maySelectCampus(networks: [WiFiNetwork], permissionAuthorized: Bool, ownedHotspotSSID: String?) -> Bool {
     permissionAuthorized && networks.allSatisfy { $0.ssid.map { $0 == ownedHotspotSSID } ?? ($0.bssid == nil && $0.ip == nil) }

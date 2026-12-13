@@ -57,8 +57,8 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     private var ownedHotspotSSID: String?, ownedHotspotBSSID: String?, lastRequestedHotspotSSID: String?
     private var hotspotSearchStartedAt: ContinuousClock.Instant?, hotspotConfirmPollTask: Task<Void, Never>?
     private var profileRecognizesHotspot: Bool?, profileLookupGeneration: UInt = 0, profileLookupTime: ContinuousClock.Instant?
-    private var campusAssociationFailures = 0, consecutiveCampusFallbacks = 0
-    private var fallbackUntil: ContinuousClock.Instant?, wakeGraceUntil: ContinuousClock.Instant?, wakeGraceTask: Task<Void, Never>?
+    private var campusAssociationFailures = 0, fallback = CampusFallback()
+    private var wakeGraceUntil: ContinuousClock.Instant?, wakeGraceTask: Task<Void, Never>?
     private var lastPathSignature: PathSignature?, campusSearchTask: Task<Void, Never>?, connectivityTimer: Timer?
     private var wifiRecoveryDetail = ""
     private var authStateContext: AutoLoginEngine.UpdateContext?
@@ -102,6 +102,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         wifiRecovery.onResult = { [weak self] result in
             guard let self, self.started, !self.networkSleeping else { return }
             self.refreshNetworks()
+            guard selectNetwork(self.networks) == nil || result == .connected else { return }
             switch result {
             case .connected:
                 self.campusAssociationFailures = 0; self.clearOwnedHotspot()
@@ -112,7 +113,11 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             case .associationFailed:
                 self.campusAssociationFailures += 1
                 self.wifiRecoveryDetail = "连接校园 Wi‑Fi 失败（第 \(self.campusAssociationFailures) 次）；请检查系统 Wi‑Fi 设置。"
-                if self.campusAssociationFailures >= 3 { self.campusAssociationFailures = 0; self.enterCampusFallback() }
+                if self.campusAssociationFailures >= 3 {
+                    self.campusAssociationFailures = 0
+                    self.fallback.begin()
+                    self.startHotspotIfAllowed()
+                }
             case .failed(let msg): self.wifiRecoveryDetail = msg
             case .cancelled: break
             }
@@ -195,7 +200,11 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     private func resetTrafficMonitoring() {
         trafficTask?.cancel()
         trafficTask = nil
+        let onCampus = selectNetwork(networks) != nil
+        fallback.networkChanged(onCampus: onCampus)
+        if onCampus && hotspot.enabled { hotspot.setEnabled(false) }
         guard lastPathSignature?.satisfied == true else {
+            if onCampus { fallback.observeOutage(true) }
             internetStatus = .pathUnavailable
             return
         }
@@ -203,12 +212,16 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         trafficTask = Task { [weak self] in
             let monitor = PassiveConnectivity()
             while !Task.isCancelled {
-                let status = await monitor.sample()
+                let sample = await monitor.sampleWithOutageEvidence()
                 guard !Task.isCancelled, let self else { return }
-                self.internetStatus = switch status {
+                self.internetStatus = switch sample.status {
                 case .unknown: .pathAvailable
                 case .responding: .responding
                 case .stalled: .stalled
+                }
+                if onCampus, let campus = selectNetwork(self.networks) {
+                    self.fallback.observeOutage(sample.outage)
+                    self.reconcileCampus(campus)
                 }
                 do { try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100)) }
                 catch { return }
@@ -218,10 +231,19 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     private func clearOwnedHotspot() { ownedHotspotSSID = nil; ownedHotspotBSSID = nil; lastRequestedHotspotSSID = nil }
 
-    private func enterCampusFallback() {
-        consecutiveCampusFallbacks += 1
-        fallbackUntil = .now.advanced(by: .seconds(fallbackCooldownSeconds(consecutiveFallbacks: consecutiveCampusFallbacks)))
-        wifiRecovery.cancel(); startHotspotIfAllowed()
+    private func reconcileCampus(_ campus: WiFiNetwork) {
+        fallback.expire()
+        if fallback.until != nil { return }
+        if hotspot.enabled { hotspot.setEnabled(false) }
+        guard wakeGraceUntil == nil, !isWiredEthernet, isLocationAuthorized,
+              fallback.shouldReplaceCampus(campus, state: hasCurrentAuthState ? state : nil) else { return }
+        // An authentication result or traffic sample may arrive before the Wi-Fi change event.
+        refreshNetworks()
+        guard hasCurrentAuthState, selectNetwork(networks) == campus, acquireWiFiControlIfNeeded(),
+              networks.allSatisfy({ $0.ssid.map { $0 == campus.ssid } ?? ($0.bssid == nil && $0.ip == nil) }) else { return }
+        fallback.begin()
+        wifiRecovery.cancel()
+        enableHotspot()
     }
 
     private func updateHotspotConfirmPolling() {
@@ -264,10 +286,11 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             if hotspot.enabled { hotspot.setEnabled(false) }
             wifiRecoveryDetail = "已连接热点，等待校园网恢复。"; return
         }
-        let ssid = AppConstants.defaultCampusSSID, fallback = fallbackUntil.map { ContinuousClock.now < $0 } ?? false
-        let allowed = maySelectCampus(networks: networks, permissionAuthorized: true, ownedHotspotSSID: activeHotspotSSID)
-            || (fallback && selectNetwork(networks) != nil && networks.allSatisfy { $0.ssid.map { $0 == ssid } ?? ($0.bssid == nil && $0.ip == nil) })
-        guard allowed else { return }
+        guard maySelectCampus(networks: networks, permissionAuthorized: true, ownedHotspotSSID: activeHotspotSSID) else { return }
+        enableHotspot()
+    }
+
+    private func enableHotspot() {
         if !hotspot.enabled { hotspot.setEnabled(true) }
         hotspot.networkAvailable(false)
     }
@@ -277,16 +300,13 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         guard !isWiredEthernet, isLocationAuthorized else { wifiRecovery.cancel(); hotspot.setEnabled(false); return }
         if let grace = wakeGraceUntil, ContinuousClock.now < grace { return }
         wakeGraceUntil = nil
-        if let until = fallbackUntil {
-            if ContinuousClock.now < until { startHotspotIfAllowed(); return }
-            fallbackUntil = nil
-            if (state.phase == .credentials || state.phase == .configError),
-               hasCurrentAuthState, shouldFallbackForAuthentication(state, campus: selectNetwork(networks)) {
-                enterCampusFallback()
-                return
-            }
+        if let campus = selectNetwork(networks) {
+            wifiRecovery.cancel()
+            reconcileCampus(campus)
+            return
         }
-        if selectNetwork(networks) != nil { wifiRecovery.cancel(); hotspot.setEnabled(false); return }
+        fallback.expire()
+        if fallback.until != nil { startHotspotIfAllowed(); return }
 
         if shouldPauseCampusSearchForHotspot(enabled: hotspot.enabled, phase: hotspot.phase) {
             let linked = networks.filter { $0.ssid != nil || $0.bssid != nil || $0.ip != nil }
@@ -307,7 +327,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             await self.hotspot.waitUntilIdle(); self.campusSearchTask = nil
             let verified = self.activeHotspotSSID
             guard !Task.isCancelled, self.started, !self.networkSleeping, self.engineSnapshot.read().generation == gen,
-                  self.fallbackUntil == nil, !self.isWiredEthernet,
+                  self.fallback.until == nil, !self.isWiredEthernet,
                   maySelectCampus(networks: self.networks, permissionAuthorized: self.isLocationAuthorized, ownedHotspotSSID: verified) else { return }
             self.wifiRecovery.request(snapshot: self.engineSnapshot, ownedHotspotSSID: verified)
         }
@@ -318,7 +338,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         networkSleeping = true; wakeGraceTask?.cancel(); wakeGraceTask = nil; wakeGraceUntil = nil
         internetStatus = .sleeping
         hotspotConfirmPollTask?.cancel(); hotspotConfirmPollTask = nil; wifiRecovery.cancel(); campusSearchTask?.cancel()
-        hotspot.suspend(); hotspot.setEnabled(false); fallbackUntil = nil; consecutiveCampusFallbacks = 0
+        hotspot.suspend(); hotspot.setEnabled(false); fallback = CampusFallback()
         lastRequestedHotspotSSID = nil; hotspotSearchStartedAt = nil
         profileRecognizesHotspot = nil; profileLookupTime = nil; profileLookupGeneration &+= 1
         stopPathMonitoring()
@@ -327,7 +347,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     @objc private func networkDidWake() {
         guard started, networkSleeping else { return }
-        networkSleeping = false; consecutiveCampusFallbacks = 0; wakeGraceUntil = .now.advanced(by: .seconds(6))
+        networkSleeping = false; wakeGraceUntil = .now.advanced(by: .seconds(6))
         internetStatus = .waitingForPath
         // A new monitor reports its initial path even when the interfaces are unchanged after sleep.
         startPathMonitoring()
@@ -364,7 +384,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
         let recheck = credentialsChanged || retryBlockedCredentials
         if recheck {
-            consecutiveCampusFallbacks = 0; fallbackUntil = nil
+            fallback = CampusFallback()
             if hotspot.enabled { hotspot.setEnabled(false) }
             requestCheck(pathChanged: true, forceAuthentication: true)
         }
@@ -406,7 +426,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
         } else {
             "校园网：等待认证"
         }
-        if let u = fallbackUntil, ContinuousClock.now < u { return (title, "暂缓尝试校园网（剩余 \(max(1, Int((u - ContinuousClock.now).components.seconds))) 秒）") }
+        if campus == nil, let u = fallback.until, ContinuousClock.now < u { return (title, "暂缓尝试校园网（剩余 \(max(1, Int((u - ContinuousClock.now).components.seconds))) 秒）") }
         if campus == nil { return (title, wifiRecoveryDetail.isEmpty ? "目标 SSID：\(ssid)" : wifiRecoveryDetail) }
         if !isCurrent { return (title, "等待确认当前校园 Wi‑Fi 的认证状态。") }
         if state.checking { return (title, state.detail.isEmpty ? "正在检查校园网状态…" : state.detail) }
@@ -444,8 +464,9 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     private func apply(state: AppState, context: AutoLoginEngine.UpdateContext) {
         self.state = state
         authStateContext = context
-        if state.phase == .online { consecutiveCampusFallbacks = 0 }
-        if shouldFallbackForAuthentication(state, campus: selectNetwork(networks)), fallbackUntil == nil { enterCampusFallback() }
+        guard let campus = selectNetwork(networks) else { return }
+        if state.phase == .online && !state.checking { fallback = CampusFallback() }
+        reconcileCampus(campus)
     }
 
     private func refreshNetworks(pathChanged: Bool = false) {
@@ -459,6 +480,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
             hotspot.networkAvailable(true)
         }
         let changed = networks != refreshed
+        networks = refreshed
         if pathChanged || changed { resetTrafficMonitoring() }
         if changed { profileRecognizesHotspot = nil; profileLookupTime = nil; profileLookupGeneration &+= 1 }
         if isLocationAuthorized, profileLookupTime.map({ ContinuousClock.now - $0 >= .seconds(30) }) ?? true {
@@ -471,7 +493,6 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
                 self.profileRecognizesHotspot = result
             }
         }
-        networks = refreshed
         if !maySelectCampus(networks: refreshed, permissionAuthorized: isLocationAuthorized, ownedHotspotSSID: activeHotspotSSID) {
             wifiRecovery.cancel(); if changed { campusAssociationFailures = 0 }
         }
