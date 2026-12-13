@@ -58,7 +58,7 @@ public enum LoginService {
             if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
             lastRoute = route.rawValue
             guard let request = makeRequest(url: target, parameters: params, referer: referer) else { errors.append("认证地址无效"); continue }
-            let response = await perform(request: request, route: route, shouldContinue: stillConnected, systemProxy: systemProxy, timeout: timeout)
+            let response = await perform(request: request, route: route, systemProxy: systemProxy, timeout: timeout)
             if !stillConnected() || Task.isCancelled { return (.networkChanged, lastRoute) }
             switch response {
             case .failure(let err):
@@ -77,7 +77,7 @@ public enum LoginService {
     }
 
     private static func perform(
-        request: URLRequest, route: AuthRoute, shouldContinue: @escaping @Sendable () -> Bool, systemProxy: URL?, timeout: TimeInterval
+        request: URLRequest, route: AuthRoute, systemProxy: URL?, timeout: TimeInterval
     ) async -> Result<(status: Int, body: Data, redirect: String?), AppError> {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = false; cfg.timeoutIntervalForRequest = timeout; cfg.timeoutIntervalForResource = timeout
@@ -95,22 +95,12 @@ public enum LoginService {
 
         let delegate = LoginSessionDelegate(), session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let watchdog = Task {
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int((timeout + 1) * 1000)))
-            while !Task.isCancelled {
-                if !shouldContinue() || ContinuousClock.now >= deadline { session.invalidateAndCancel(); return }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
-        defer { watchdog.cancel() }
-
         do {
             let (data, resp) = try await session.data(for: request)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if let redirect = delegate.redirectLocation() { return .success((code == 0 ? 302 : code, data, redirect)) }
             return code == 0 ? .failure(AppError(message: "连接中断")) : .success((code, data, nil))
         } catch {
-            if !shouldContinue() || Task.isCancelled { return .failure(AppError(message: "检查已停止")) }
             let msg = switch (error as? URLError)?.code {
             case .timedOut: "连接超时"
             case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet: "无法建立连接（请检查网络或代理是否启动）"

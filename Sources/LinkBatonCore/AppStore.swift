@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 
 private let configKeyV2 = "config.v2", legacyConfigKeyV1 = "config.v1", stateKey = "state.v1"
 
@@ -150,35 +149,5 @@ public final class AppStore: @unchecked Sendable {
     public enum StoreError: LocalizedError, Equatable {
         case invalidConfig(String)
         public var errorDescription: String? { switch self { case .invalidConfig(let r): r } }
-    }
-}
-
-public final class LogStore: @unchecked Sendable {
-    private let paths: AppPaths, lock = NSLock(), osLogger = Logger(subsystem: AppConstants.bundleIdentifier, category: "network")
-    private let formatter: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f }()
-    private var lastCleanupDay: String?
-
-    public init(paths: AppPaths) { self.paths = paths }
-    public func append(state: AppState) { append(rawMessage: "[\(state.phase.rawValue.isEmpty ? "idle" : state.phase.rawValue)] \(routeLabel(state.route)) / \(state.detail)") }
-    public func append(rawMessage: String) {
-        osLogger.info("\(rawMessage, privacy: .public)")
-        lock.withLock {
-            let now = Date(), ts = formatter.string(from: now), day = String(ts.prefix(10)), line = "\(ts) \(rawMessage)"
-            do {
-                if !FileManager.default.fileExists(atPath: paths.logs.path) { try ensurePrivateDirectory(paths.logs) }
-                if lastCleanupDay != day { cleanup(now: now); lastCleanupDay = day }
-                let file = paths.logs.appendingPathComponent("\(day).log")
-                if !FileManager.default.fileExists(atPath: file.path) { FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
-                let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
-                try handle.seekToEnd(); try handle.write(contentsOf: Data((line + "\n").utf8))
-            } catch { osLogger.error("日志写入失败：\(error.localizedDescription, privacy: .public)") }
-        }
-    }
-
-    private func cleanup(now: Date) {
-        for entry in (try? FileManager.default.contentsOfDirectory(at: paths.logs, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where entry.pathExtension == "log" {
-            if let date = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-               now.timeIntervalSince(date) > 7 * 86400 { try? FileManager.default.removeItem(at: entry) }
-        }
     }
 }

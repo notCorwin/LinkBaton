@@ -49,11 +49,44 @@ app_pids() {
   } | awk 'NR == FNR { paths[$0] = 1; next }
     { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if ($0 in paths) print pid }' - <(ps -axo pid=,command=)
 }
+# Register first so an exit or ready-file creation cannot be lost between checks.
+wait_for_event() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import os, select, sys, time
+
+kind, value, timeout = sys.argv[1:]
+deadline = time.monotonic() + float(timeout)
+queue = select.kqueue()
+
+def next_event():
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.exit(1)
+    events = queue.control(None, 1, remaining)
+    if not events:
+        sys.exit(1)
+    return events[0].ident
+
+if kind == "exit":
+    pending = set(map(int, value.split()))
+    for pid in list(pending):
+        try:
+            queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            pending.remove(pid)
+    while pending:
+        pending.remove(next_event())
+else:
+    directory = os.open(os.path.dirname(value), os.O_RDONLY)
+    queue.control([select.kevent(directory, filter=select.KQ_FILTER_VNODE,
+        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=select.KQ_NOTE_WRITE)], 0)
+    while not os.path.isfile(value):
+        next_event()
+PY
+}
 wait_for_pids() {
-  for _ in {1..20}; do
-    local alive=false; for pid in $1; do kill -0 "$pid" 2>/dev/null && alive=true; done
-    [[ "$alive" == false ]] && return 0; sleep 0.25
-  done; return 1
+  [[ -z "$1" ]] || wait_for_event exit "$1" 5
 }
 quit_app() {
   [[ -x "$APP_EXEC" ]] && "$APP_EXEC" --unregister >/dev/null 2>&1 || true
@@ -73,6 +106,12 @@ switch_app() {
 }
 run_self_test() {
   local root; root="$(mktemp -d "${TMPDIR:-/tmp}/linkbaton-install.XXXXXX")"; trap 'rm -rf "$root"' RETURN
+  true & local child=$!
+  wait "$child"
+  wait_for_pids "$child"
+  touch "$root/ready"
+  wait_for_event ready "$root/ready" 1
+  if wait_for_event ready "$root/missing" 0; then return 1; fi
   mkdir -p "$root/destination/Contents" "$root/staged/Contents"
   printf 'old' > "$root/destination/Contents/version"; printf 'new' > "$root/staged/Contents/version"
   switch_app "$root/staged" "$root/destination" "$root/previous"
@@ -142,14 +181,12 @@ SWITCH_STARTED=true
 
 READY_FILE="$STAGING_DIR/ready"
 open --env "LINKBATON_READY_FILE=$READY_FILE" "$APP_DEST"; new_pid=""
-for _ in {1..40}; do
-  if [[ ! -f "$READY_FILE" ]]; then sleep 0.25; continue; fi
+if wait_for_event ready "$READY_FILE" 10; then
   candidate="$(app_pids | head -n 1)"
   if [[ -n "$candidate" && "$(ps -p "$candidate" -o command= | sed 's/^[[:space:]]*//')" == "$APP_EXEC" && "$(plutil -extract CFBundleVersion raw -o - "$APP_DEST/Contents/Info.plist")" == "$EXPECTED_VERSION" ]]; then
-    new_pid="$candidate"; break
+    new_pid="$candidate"
   fi
-  sleep 0.5
-done
+fi
 [[ -n "$new_pid" ]] || { echo "App 未能启动或版本校验失败，请检查系统日志。" >&2; exit 1; }
 
 rm -f "$OLD_PLIST"; while IFS= read -r app; do rm -rf "$app"; done < <(legacy_apps)

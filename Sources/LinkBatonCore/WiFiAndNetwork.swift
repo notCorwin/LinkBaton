@@ -1,9 +1,7 @@
 import CoreWLAN
 import Darwin
 import Foundation
-import HotspotCore
 import Network
-import ObjectiveC
 
 struct UsableIPv4Address: Equatable, Sendable {
     let rawValue: String
@@ -53,24 +51,6 @@ public func selectNetwork(_ networks: [WiFiNetwork]) -> WiFiNetwork? {
     networks.first { $0.ssid == AppConstants.defaultCampusSSID }
 }
 
-public func campusConnectionStatus(networks: [WiFiNetwork], permissionAuthorized: Bool, state: AppState) -> String {
-    guard permissionAuthorized else { return "需要定位权限" }
-    guard let net = selectNetwork(networks) else { return "未连接" }
-    guard state.network == net.key else { return state.checking ? "登录中" : "未登录" }
-    switch state.phase {
-    case .waitingIP: return "等待分配 IP"
-    case .online: return "已登录"
-    case .credentials: return state.checking ? "登录中" : "认证失败"
-    case .configError: return state.checking ? "登录中" : "设置有误"
-    case .retry: return state.checking ? "登录中" : "重试中（第 \(state.attempt) 次）"
-    default: return state.checking ? "登录中" : "未登录"
-    }
-}
-
-public func shouldFallbackForAuthentication(_ state: AppState, campus: WiFiNetwork?) -> Bool {
-    campus.map { state.warrantsHotspotFallback(on: $0) } ?? false
-}
-
 struct InterfaceIPv4Entry: Equatable, Sendable { let interfaceName, ip: String; let isUpAndRunning: Bool }
 
 func selectPrimaryIPv4Addresses(from entries: [InterfaceIPv4Entry]) -> [String: UsableIPv4Address] {
@@ -109,6 +89,9 @@ private func interfaceUsableIPv4Addresses() -> [String: UsableIPv4Address] {
 public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
     private let client = CWWiFiClient.shared(), lock = NSLock()
     private var monitoring = false
+    private var campusVisible = false
+    public var onCampusAppeared: (@Sendable () -> Void)?
+    public var onPowerChange: (@Sendable () -> Void)?
     public var onChange: (@Sendable () -> Void)?
 
     public override init() { super.init() }
@@ -117,11 +100,11 @@ public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
 
     private func registerEvents() {
         client.delegate = self
-        for e in [CWEventType.ssidDidChange, .bssidDidChange, .linkDidChange, .powerDidChange] { _ = try? client.startMonitoringEvent(with: e) }
+        for e in [CWEventType.ssidDidChange, .bssidDidChange, .linkDidChange, .powerDidChange, .scanCacheUpdated] { _ = try? client.startMonitoringEvent(with: e) }
     }
 
     private func scheduleResubscribe() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, self.lock.withLock({ self.monitoring }) else { return }
             self.registerEvents(); self.onChange?()
         }
@@ -134,85 +117,36 @@ public final class WiFiMonitor: NSObject, CWEventDelegate, @unchecked Sendable {
         }
     }
 
-    public static func personalHotspotProfile(networks: [WiFiNetwork]) -> Bool? {
-        let linked = networks.filter { $0.ssid != nil || $0.bssid != nil || $0.ip != nil }
-        guard linked.count == 1, let net = linked.first, let ssid = net.ssid, ssid != AppConstants.defaultCampusSSID, net.bssid != nil,
-              let profiles = CWWiFiClient().interface(withName: net.interfaceName)?.configuration()?.networkProfiles else { return nil }
-        let matching = profiles.compactMap { $0 as? CWNetworkProfile }.filter { $0.ssid == ssid }
-        let sel = NSSelectorFromString("isPersonalHotspot")
-        guard matching.count == 1, let profile = matching.first, profile.responds(to: sel),
-              let m = class_getInstanceMethod(type(of: profile), sel), method_getNumberOfArguments(m) == 2 else { return nil }
-        let ret = method_copyReturnType(m); defer { free(ret) }
-        switch String(cString: ret) {
-        case "B": return unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector) -> Bool).self)(profile, sel)
-        case "c": return unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector) -> Int8).self)(profile, sel) != 0
-        default: return nil
+    public func scanCacheUpdatedForWiFiInterface(withName name: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({ self.monitoring }),
+                  let results = self.client.interface(withName: name)?.cachedScanResults() else { return }
+            let visible = results.contains { $0.ssid == AppConstants.defaultCampusSSID }
+            // React only to an appearance. Our own scans also update this cache.
+            let appeared = visible && !self.campusVisible
+            self.campusVisible = visible
+            if appeared { self.onCampusAppeared?() }
         }
     }
 
     public func ssidDidChangeForWiFiInterface(withName _: String) { onChange?() }
     public func bssidDidChangeForWiFiInterface(withName _: String) { onChange?() }
     public func linkDidChangeForWiFiInterface(withName _: String) { onChange?() }
-    public func powerStateDidChangeForWiFiInterface(withName _: String) { onChange?() }
-    public func clientConnectionInterrupted() { scheduleResubscribe(); onChange?() }
-    public func clientConnectionInvalidated() { scheduleResubscribe(); onChange?() }
+    public func powerStateDidChangeForWiFiInterface(withName _: String) { (onPowerChange ?? onChange)?() }
+    public func clientConnectionInterrupted() { scheduleResubscribe() }
+    public func clientConnectionInvalidated() { scheduleResubscribe() }
 }
 
 public struct PathSignature: Equatable, Sendable {
-    public let satisfied, usesWiFi, usesEthernet, isExpensive: Bool
+    public let satisfied, usesWiFi, usesEthernet: Bool
     public let interfaces, gateways: [String]
     public init(_ path: NWPath) {
         satisfied = path.status == .satisfied; usesWiFi = path.usesInterfaceType(.wifi)
-        usesEthernet = path.usesInterfaceType(.wiredEthernet); isExpensive = path.isExpensive
+        usesEthernet = path.usesInterfaceType(.wiredEthernet)
         interfaces = path.availableInterfaces.map(\.name).sorted(); gateways = path.gateways.map(\.debugDescription).sorted()
     }
 }
 
-public func shouldPauseCampusSearchForHotspot(enabled: Bool, phase: HotspotPhase) -> Bool {
-    guard enabled else { return false }
-    switch phase {
-    case .browsing, .activating, .joining, .confirming, .retrying: return true
-    case .disabled, .suspended, .waitingForNetwork, .networkAvailable, .failed: return false
-    }
-}
-
-public func fallbackCooldownSeconds(consecutiveFallbacks: Int) -> Int { min(120 * (1 << min(max(0, consecutiveFallbacks - 1), 3)), 600) }
-
-public struct CampusFallback {
-    private var outageSince: ContinuousClock.Instant?
-    private var consecutiveFallbacks = 0
-    public private(set) var until: ContinuousClock.Instant?
-
-    public init() {}
-
-    public mutating func begin(now: ContinuousClock.Instant = .now) {
-        consecutiveFallbacks += 1
-        until = now + .seconds(fallbackCooldownSeconds(consecutiveFallbacks: consecutiveFallbacks))
-    }
-
-    public mutating func networkChanged(onCampus: Bool) {
-        outageSince = nil
-        // Cooldown delays scanning from a hotspot. It cannot override a new campus connection.
-        if onCampus { until = nil }
-    }
-
-    public mutating func observeOutage(_ outage: Bool, now: ContinuousClock.Instant = .now) {
-        outageSince = outage ? (outageSince ?? now) : nil
-        if !outage { until = nil }
-    }
-
-    public mutating func expire(now: ContinuousClock.Instant = .now) {
-        if let until, now >= until { self.until = nil }
-    }
-
-    public func shouldReplaceCampus(_ campus: WiFiNetwork, state: AppState?, now: ContinuousClock.Instant = .now) -> Bool {
-        guard let outageSince, now - outageSince >= .seconds(10),
-              campus.ssid == AppConstants.defaultCampusSSID, campus.usableAddress != nil, let state else { return false }
-        return shouldFallbackForAuthentication(state, campus: campus)
-    }
-}
-
-public func campusCandidateEligible(rssi: Int, replacingHotspot: Bool) -> Bool { !replacingHotspot || rssi >= -72 }
 public func maySelectCampus(networks: [WiFiNetwork], permissionAuthorized: Bool, ownedHotspotSSID: String?) -> Bool {
     permissionAuthorized && networks.allSatisfy { $0.ssid.map { $0 == ownedHotspotSSID } ?? ($0.bssid == nil && $0.ip == nil) }
 }
@@ -221,67 +155,17 @@ public func verifiedHotspotSSID(_ ssid: String?, bssid: String?, networks: [WiFi
     return ssid
 }
 
-public struct ConfirmedHotspot: Codable, Equatable, Sendable { public let ssid, bssid: String; public let confirmedAt: Date }
+public enum CampusSearchResult: Equatable, Sendable {
+    case connected, absent, associationFailed, failed(String), cancelled
 
-public final class HotspotIdentityCache: @unchecked Sendable {
-    private let defaults: UserDefaults, key = "confirmedHotspot.v1", lock = NSLock()
-    private var saved: ConfirmedHotspot?
-
-    public init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        saved = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(ConfirmedHotspot.self, from: $0) }
-    }
-
-    public func remember(ssid: String, bssid: String, now: Date = Date()) {
-        let id = ConfirmedHotspot(ssid: ssid, bssid: bssid, confirmedAt: now)
-        guard !ssid.isEmpty, !bssid.isEmpty, let data = try? JSONEncoder().encode(id) else { return }
-        lock.withLock { saved = id; defaults.set(data, forKey: key) }
-    }
-
-    public func matching(networks: [WiFiNetwork], now: Date = Date()) -> ConfirmedHotspot? {
-        lock.withLock {
-            guard let s = saved else { return nil }
-            guard !s.ssid.isEmpty, !s.bssid.isEmpty, now >= s.confirmedAt, now.timeIntervalSince(s.confirmedAt) < 30 * 86400 else {
-                saved = nil; defaults.removeObject(forKey: key); return nil
-            }
-            return networks.contains(where: { $0.ssid == s.ssid && $0.bssid == s.bssid && $0.ip != nil }) ? s : nil
-        }
-    }
+    public var shouldTryHotspot: Bool { self == .absent }
 }
-
-public enum WiFiControlIssue: Equatable, Sendable { case occupied, unavailable }
-public func hotspotRecognition(profile: Bool?, cachedMatch: Bool, pathExpensive: Bool = false) -> Bool? { profile ?? (cachedMatch || pathExpensive ? true : nil) }
-
-public func personalHotspotStatus(
-    networks: [WiFiNetwork], permissionAuthorized: Bool, ownedSSID: String?, ownedBSSID: String?,
-    sleeping: Bool, controlIssue: WiFiControlIssue?, phase: HotspotPhase,
-    recognizedHotspot: Bool? = nil
-) -> String {
-    if sleeping { return "已暂停" }
-    guard permissionAuthorized else { return "需要定位权限" }
-    if verifiedHotspotSSID(ownedSSID, bssid: ownedBSSID, networks: networks) != nil || recognizedHotspot == true { return "已连接" }
-    if controlIssue == .occupied { return "其他应用占用" }
-    if controlIssue == .unavailable { return "控制权获取失败" }
-    switch phase {
-    case .activating, .joining, .confirming: return "连接中"
-    case .browsing: return "查找中"
-    case .retrying: return "暂不可用，重试中"
-    case .failed: return "暂不可用"
-    case .waitingForNetwork: return "准备中"
-    case .suspended: return "已暂停"
-    case .disabled, .networkAvailable: break
-    }
-    if recognizedHotspot == false { return "未连接" }
-    return networks.contains { ($0.ssid != nil && $0.ssid != AppConstants.defaultCampusSSID) || ($0.ssid == nil && $0.bssid != nil) } ? "无法识别" : "未连接"
-}
-
-public enum CampusSearchResult: Equatable, Sendable { case connected, absent, associationFailed, failed(String), cancelled }
 
 @MainActor
 public final class WiFiRecovery {
-    private var inFlightTask: Task<Void, Never>?, nextAttempt = ContinuousClock.now
+    private var inFlightTask: Task<Void, Never>?
     public var onResult: ((CampusSearchResult) -> Void)?
-    public var canRequest: Bool { inFlightTask == nil && ContinuousClock.now >= nextAttempt }
+    public var canRequest: Bool { inFlightTask == nil }
 
     public init() {}
     public func cancel() { inFlightTask?.cancel() }
@@ -299,8 +183,8 @@ public final class WiFiRecovery {
             let result = await Self.connect(ownedHotspotSSID: ownedHotspotSSID, stillNeeded: stillNeeded)
             guard let self else { return }
             self.inFlightTask = nil
-            self.nextAttempt = Task.isCancelled ? .now : .now.advanced(by: .seconds(ownedHotspotSSID != nil ? 90 : 15))
-            if !Task.isCancelled { self.onResult?(result) }
+            guard !Task.isCancelled, result == .connected || stillNeeded() else { return }
+            self.onResult?(result)
         }
     }
 
@@ -311,26 +195,35 @@ public final class WiFiRecovery {
         let campusSSID = AppConstants.defaultCampusSSID
         let campusSSIDData = Data(campusSSID.utf8)
         func mayReplace() -> Bool { interfaces.allSatisfy { $0.ssid().map { $0 == ownedHotspotSSID } ?? ($0.bssid() == nil) } }
-        var scanned = false, scanFail = false, assocFail = false
+        var campusVisible = false
+        var scanFailed = false
         for iface in interfaces {
             guard stillNeeded(), mayReplace() else { return .cancelled }
             do {
                 if !iface.powerOn() {
                     try iface.setPower(true)
-                    for _ in 0..<15 { guard stillNeeded(), mayReplace() else { return .cancelled }; try? await Task.sleep(for: .milliseconds(100)) }
+                    guard iface.powerOn() else { return .cancelled }
                 }
                 guard stillNeeded(), mayReplace() else { return .cancelled }
-                let candidates = try iface.scanForNetworks(withSSID: campusSSIDData)
-                    .filter { $0.ssid == campusSSID && $0.supportsSecurity(.none) && !$0.ibss && campusCandidateEligible(rssi: $0.rssiValue, replacingHotspot: ownedHotspotSSID != nil) }
+                let matches = try iface.scanForNetworks(withSSID: campusSSIDData)
+                    .filter { $0.ssid == campusSSID }
+                guard !matches.isEmpty else { continue }
+                // A visible SSID still rules out hotspot fallback if we cannot join it.
+                campusVisible = true
+                let candidates = matches.filter { $0.supportsSecurity(.none) && !$0.ibss }
                     .sorted { $0.rssiValue > $1.rssiValue }
-                scanned = true
                 for net in candidates {
                     guard stillNeeded(), mayReplace() else { return .cancelled }
-                    do { try iface.associate(to: net, password: nil); return .connected } catch { assocFail = true }
+                    do {
+                        try iface.associate(to: net, password: nil)
+                        return .connected
+                    } catch { continue }
                 }
-            } catch { scanFail = true }
+            } catch { scanFailed = true }
         }
         guard stillNeeded() else { return .cancelled }
-        return assocFail ? .associationFailed : (scanFail || !scanned) ? .failed("扫描校园 Wi-Fi 失败；请检查系统 Wi-Fi 设置与定位权限。") : .absent
+        if campusVisible { return .associationFailed }
+        if scanFailed { return .failed("扫描校园 Wi-Fi 失败；请检查系统 Wi-Fi 设置与定位权限。") }
+        return .absent
     }
 }

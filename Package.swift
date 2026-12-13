@@ -17,8 +17,8 @@ let package = Package(
     ],
     dependencies: [hotspotDep],
     targets: [
-        .target(name: "LinkBatonCore", dependencies: [hotspotCore]),
+        .target(name: "LinkBatonCore"),
         .executableTarget(name: "LinkBaton", dependencies: ["LinkBatonCore", hotspotCore]),
-        .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore", hotspotCore])
+        .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore"])
     ]
 )

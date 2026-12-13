@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import HotspotCore
 import Network
 import Testing
 @testable import LinkBatonCore
@@ -149,27 +148,84 @@ struct LinkBatonCoreTests {
         _ = try AppInstanceLock(path: lockPath)
     }
 
-    @Test("Wi-Fi and personal hotspot policies")
+    @Test("Only a confirmed app-managed hotspot may be replaced by campus Wi-Fi")
     func wifiAndHotspotPolicies() {
-        let disc = WiFiNetwork(interfaceName: "en0", ssid: nil, bssid: nil, ip: nil)
+        let disconnected = WiFiNetwork(interfaceName: "en0", ssid: nil, bssid: nil, ip: nil)
         let hotspot = WiFiNetwork(interfaceName: "en0", ssid: "Phone", bssid: "bb", ip: "192.0.2.2")
-        let campus = WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "10.183.0.2")
+        let campus = WiFiNetwork(interfaceName: "en1", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "10.183.0.2")
+        let unknown = WiFiNetwork(interfaceName: "en0", ssid: nil, bssid: "cc", ip: "192.168.1.1")
 
-        #expect(selectNetwork([WiFiNetwork(interfaceName: "en0", ssid: "other", bssid: nil, ip: "10.183.0.2"), WiFiNetwork(interfaceName: "en1", ssid: AppConstants.defaultCampusSSID, bssid: nil, ip: "192.0.2.1")])?.interfaceName == "en1")
-        #expect(personalHotspotStatus(networks: [hotspot], permissionAuthorized: true, ownedSSID: "Phone", ownedBSSID: "bb", sleeping: false, controlIssue: nil, phase: .disabled) == "已连接")
-        #expect(personalHotspotStatus(networks: [disc], permissionAuthorized: true, ownedSSID: nil, ownedBSSID: nil, sleeping: false, controlIssue: nil, phase: .disabled) == "未连接")
-        #expect(personalHotspotStatus(networks: [hotspot], permissionAuthorized: true, ownedSSID: nil, ownedBSSID: nil, sleeping: false, controlIssue: nil, phase: .disabled, recognizedHotspot: true) == "已连接")
-        #expect(hotspotRecognition(profile: nil, cachedMatch: false, pathExpensive: true) == true && hotspotRecognition(profile: false, cachedMatch: true, pathExpensive: true) == false)
-        #expect(maySelectCampus(networks: [disc], permissionAuthorized: true, ownedHotspotSSID: nil) && maySelectCampus(networks: [hotspot], permissionAuthorized: true, ownedHotspotSSID: "Phone") && !maySelectCampus(networks: [hotspot], permissionAuthorized: true, ownedHotspotSSID: nil))
-
-        var state = AppState(); state.network = campus.key; state.phase = .credentials; state.checking = false
-        #expect(shouldFallbackForAuthentication(state, campus: campus))
-        state.checking = true; #expect(!shouldFallbackForAuthentication(state, campus: campus))
-        #expect(fallbackCooldownSeconds(consecutiveFallbacks: 1) == 120 && fallbackCooldownSeconds(consecutiveFallbacks: 4) == 600)
-        #expect(!campusCandidateEligible(rssi: -82, replacingHotspot: true) && campusCandidateEligible(rssi: -68, replacingHotspot: true) && campusCandidateEligible(rssi: -82, replacingHotspot: false))
+        #expect(selectNetwork([hotspot, campus]) == campus)
+        #expect(verifiedHotspotSSID("Phone", bssid: "bb", networks: [hotspot]) == "Phone")
+        #expect(verifiedHotspotSSID("Phone", bssid: "cc", networks: [hotspot]) == nil)
+        #expect(maySelectCampus(networks: [disconnected], permissionAuthorized: true, ownedHotspotSSID: nil))
+        #expect(maySelectCampus(networks: [hotspot], permissionAuthorized: true, ownedHotspotSSID: "Phone"))
+        #expect(!maySelectCampus(networks: [disconnected], permissionAuthorized: false, ownedHotspotSSID: nil))
+        for linked in [campus, hotspot, unknown] {
+            #expect(!maySelectCampus(networks: [linked], permissionAuthorized: true, ownedHotspotSSID: nil))
+        }
     }
 
-    @Test("AutoLoginEngine preserves manual flag when checkNow arrives mid-cycle")
+    @Test("Only confirmed campus absence permits a hotspot, regardless of past failures")
+    func hotspotFallback() {
+        for result in [CampusSearchResult.connected, .associationFailed, .failed("scan"), .cancelled] {
+            #expect(!result.shouldTryHotspot)
+        }
+        #expect(CampusSearchResult.absent.shouldTryHotspot)
+    }
+
+    @Test("Switching to a hotspot discards an in-flight campus login and stops retries")
+    func leaveCampusDuringLogin() async throws {
+        try await withTempEnv("switch") { paths, defaults in
+            let store = AppStore(defaults: defaults, paths: paths, secretStore: InMemorySecretStore())
+            try store.saveConfig(AppConfig(username: "u", password: "p"))
+            let snapshot = EngineSnapshot()
+            let campus = WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "10.1.1.1")
+            let phone = WiFiNetwork(interfaceName: "en0", ssid: "Phone", bssid: "bb", ip: "192.0.2.2")
+            snapshot.update(networks: [campus], permissionAuthorized: true)
+            let queue = DispatchQueue(label: "linkbaton.stalled-login")
+            let listener = try NWListener(using: .tcp, on: .any)
+            let ready = AsyncGate(), entered = AsyncGate(), cancelled = AsyncGate(), outside = AsyncGate()
+            let calls = LockedBox(0)
+            listener.stateUpdateHandler = { if case .ready = $0 { ready.open() } }
+            listener.newConnectionHandler = { connection in
+                connection.start(queue: queue)
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                    entered.open()
+                    // Leave the HTTP request unanswered until the client cancels.
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { _, _, _, _ in
+                        connection.cancel()
+                    }
+                }
+            }
+            listener.start(queue: queue)
+            defer { listener.cancel() }
+            try #require(await ready.wait(timeout: .seconds(3)))
+            let url = try #require(URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/login"))
+            let engine = AutoLoginEngine(store: store, snapshot: snapshot, authenticate: { config, ip, stillConnected in
+                calls.modify { $0 += 1 }
+                let result = await LoginService.login(config: config, ip: ip, stillConnected: stillConnected,
+                                                      serverURL: url, timeout: 5)
+                #expect(Task.isCancelled && !stillConnected())
+                #expect(result.0 == .networkChanged && result.1 == "direct")
+                cancelled.open()
+                return result
+            }, onUpdate: { state, _ in
+                #expect(state.phase != .retry)
+                if state.phase == .outside { outside.open() }
+            })
+            await engine.start()
+            try #require(await entered.wait(timeout: .seconds(3)))
+            snapshot.update(networks: [phone], permissionAuthorized: true)
+            await engine.request()
+            #expect(await cancelled.wait(timeout: .seconds(1)))
+            #expect(await outside.wait(timeout: .seconds(3)))
+            #expect(calls.get() == 1)
+            await engine.stop()
+        }
+    }
+
+    @Test("A manual check supersedes an in-flight request, duplicate events do not")
     func manualCheckNotLostWhileRunning() async throws {
         try await withTempEnv("manual") { paths, defaults in
             let store = AppStore(defaults: defaults, paths: paths, secretStore: InMemorySecretStore())
@@ -177,43 +233,54 @@ struct LinkBatonCoreTests {
             let snapshot = EngineSnapshot()
             snapshot.update(networks: [WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "10.183.0.2")], permissionAuthorized: true)
             let calls = LockedBox(0), firstEntered = AsyncGate(), secondDone = AsyncGate(), allowFirst = AsyncGate()
-            let engine = AutoLoginEngine(store: store, snapshot: snapshot, retryDelays: [], authenticate: { _, _, _ in
+            let engine = AutoLoginEngine(store: store, snapshot: snapshot, authenticate: { _, _, _ in
                 if calls.modify({ $0 += 1; return $0 }) == 1 { firstEntered.open(); _ = await allowFirst.wait(timeout: .seconds(3)); return (.credentials, "direct") }
                 return (.online, "direct")
             }, onUpdate: { s, _ in if !s.checking && s.phase == .online { secondDone.open() } })
             await engine.start()
             #expect(await firstEntered.wait(timeout: .seconds(3)))
-            await engine.checkNow(); allowFirst.open()
+            await engine.request()
+            #expect(calls.get() == 1)
+            await engine.checkNow()
             #expect(await secondDone.wait(timeout: .seconds(3)))
+            allowFirst.open()
             #expect(calls.get() == 2)
             await engine.stop()
         }
     }
 
-    @Test("AutoLoginEngine waits for usable IPv4 and backs off retries")
-    func engineWaitsForIPv4AndBacksOff() async throws {
+    @Test("IPv4 events start bounded retries without a polling or backoff interval")
+    func engineRespondsToIPv4() async throws {
         try await withTempEnv("ipwait") { paths, defaults in
             let store = AppStore(defaults: defaults, paths: paths, secretStore: InMemorySecretStore())
             try store.saveConfig(AppConfig(username: "u", password: "p"))
             let snapshot = EngineSnapshot()
             snapshot.update(networks: [WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "169.254.1.1")], permissionAuthorized: true)
-            let authedIP = LockedBox(""), observed = LockedBox(AppState()), waitingDone = AsyncGate(), retriesDone = AsyncGate()
-            let engine = AutoLoginEngine(store: store, snapshot: snapshot, retryDelays: [0.05, 0.05], ipWaitTimeout: 0.2,
-                authenticate: { _, ip, _ in authedIP.set(ip); return (.retry("temporary"), "direct") },
+            let authedIP = LockedBox(""), observed = LockedBox(AppState()), waitingDone = AsyncGate(), retriesDone = AsyncGate(), recovered = AsyncGate()
+            let calls = LockedBox(0)
+            let engine = AutoLoginEngine(store: store, snapshot: snapshot,
+                authenticate: { _, ip, _ in
+                    authedIP.set(ip)
+                    if calls.modify({ $0 += 1; return $0 }) > 3 { return (.online, "direct") }
+                    return (.retry("temporary"), "direct")
+                },
                 onUpdate: { s, _ in
                     observed.set(s)
+                    if s.phase == .online { recovered.open() }
                     if !s.checking && s.phase == .waitingIP { waitingDone.open() }
                     if !s.checking && s.phase == .retry && s.attempt >= 3 { retriesDone.open() }
                 }
             )
             await engine.start()
-            #expect(await waitingDone.wait(timeout: .seconds(3)))
+            #expect(await waitingDone.wait(timeout: .seconds(1)))
             #expect(authedIP.get().isEmpty && observed.get().phase == .waitingIP)
-            let started = ContinuousClock.now
             snapshot.update(networks: [WiFiNetwork(interfaceName: "en0", ssid: AppConstants.defaultCampusSSID, bssid: "aa", ip: "10.183.0.2")], permissionAuthorized: true)
             await engine.request()
-            #expect(await retriesDone.wait(timeout: .seconds(3)))
-            #expect(authedIP.get() == "10.183.0.2" && observed.get().attempt == 3 && ContinuousClock.now - started >= .milliseconds(80))
+            #expect(await retriesDone.wait(timeout: .seconds(1)))
+            #expect(authedIP.get() == "10.183.0.2" && observed.get().attempt == 3)
+            await engine.request()
+            #expect(await recovered.wait(timeout: .seconds(3)))
+            #expect(calls.get() == 4 && observed.get().attempt == 0)
             await engine.stop()
         }
     }
@@ -221,7 +288,7 @@ struct LinkBatonCoreTests {
 
 private func withTempEnv(_ tag: String, _ body: (AppPaths, UserDefaults) async throws -> Void) async throws {
     let id = UUID().uuidString, root = FileManager.default.temporaryDirectory.appendingPathComponent("linkbaton-\(tag)-\(id)"), data = root.appendingPathComponent("data", isDirectory: true)
-    let paths = AppPaths(data: data, legacyConfig: data.appendingPathComponent("config.json"), legacyState: data.appendingPathComponent("state.json"), logs: root.appendingPathComponent("logs", isDirectory: true))
+    let paths = AppPaths(data: data, legacyConfig: data.appendingPathComponent("config.json"), legacyState: data.appendingPathComponent("state.json"))
     let suite = "linkbaton-\(tag)-\(id)", defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
     try await body(paths, defaults)
