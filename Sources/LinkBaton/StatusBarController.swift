@@ -4,14 +4,29 @@ import LinkBatonCore
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let model: AppModel
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let item = NSStatusBar.system.statusItem(withLength: 28)
     private let status = NSMenuItem()
 
     init(model: AppModel) {
         self.model = model
         super.init()
         item.autosaveName = AppConstants.displayName
-        item.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: AppConstants.displayName)
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "network", accessibilityDescription: AppConstants.displayName)
+            let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular).applying(.preferringHierarchical())
+            let icon = NSImageView(frame: .zero)
+            icon.image = image?.withSymbolConfiguration(config) ?? image
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(icon)
+            NSLayoutConstraint.activate([
+                icon.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+                icon.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 20),
+                icon.heightAnchor.constraint(equalToConstant: 20)
+            ])
+            button.setAccessibilityLabel(AppConstants.displayName)
+        }
 
         let menu = NSMenu()
         menu.delegate = self

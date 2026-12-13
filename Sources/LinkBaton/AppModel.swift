@@ -144,12 +144,13 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     private func startAddressMonitoring() {
         // DHCP may complete without a change to the default route.
+        // The C callback inherits MainActor isolation, checked before its body runs.
         guard let monitor = SCDynamicStoreCreate(nil, "LinkBaton" as CFString, { _, _, _ in
-            Task { @MainActor in AppModel.shared.requestCheck() }
+            AppModel.shared.requestCheck()
         }, nil) else { return }
         let patterns = ["State:/Network/Interface/[^/]+/IPv4"] as CFArray
         guard SCDynamicStoreSetNotificationKeys(monitor, nil, patterns),
-              SCDynamicStoreSetDispatchQueue(monitor, pathQueue) else { return }
+              SCDynamicStoreSetDispatchQueue(monitor, .main) else { return }
         addressMonitor = monitor
     }
 
