@@ -3,22 +3,25 @@ import Foundation
 import PackageDescription
 
 let localHotspot = ProcessInfo.processInfo.environment["LOCAL_HOTSPOT_PATH"]
-let hotspotDep: Package.Dependency = (localHotspot?.isEmpty == false)
-    ? .package(path: localHotspot!)
-    : .package(url: "https://github.com/notCorwin/Sequoia-Hotspot.git", revision: "c61dbcbca15696b56f14ac8960cbb5ac585d03af")
+let hotspotDep: Package.Dependency =
+  (localHotspot?.isEmpty == false)
+  ? .package(path: localHotspot!)
+  : .package(
+    url: "https://github.com/notCorwin/Sequoia-Hotspot.git",
+    revision: "c61dbcbca15696b56f14ac8960cbb5ac585d03af")
 let hotspotCore: Target.Dependency = .product(name: "HotspotCore", package: "sequoia-hotspot")
 
 let package = Package(
-    name: "LinkBaton",
-    platforms: [.macOS(.v15)],
-    products: [
-        .library(name: "LinkBatonCore", targets: ["LinkBatonCore"]),
-        .executable(name: "LinkBaton", targets: ["LinkBaton"])
-    ],
-    dependencies: [hotspotDep],
-    targets: [
-        .target(name: "LinkBatonCore"),
-        .executableTarget(name: "LinkBaton", dependencies: ["LinkBatonCore", hotspotCore]),
-        .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore"])
-    ]
+  name: "LinkBaton",
+  platforms: [.macOS(.v15)],
+  products: [
+    .library(name: "LinkBatonCore", targets: ["LinkBatonCore"]),
+    .executable(name: "LinkBaton", targets: ["LinkBaton"]),
+  ],
+  dependencies: [hotspotDep],
+  targets: [
+    .target(name: "LinkBatonCore"),
+    .executableTarget(name: "LinkBaton", dependencies: ["LinkBatonCore", hotspotCore]),
+    .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore"]),
+  ]
 )
