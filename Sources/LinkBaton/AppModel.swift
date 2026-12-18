@@ -3,6 +3,7 @@ import CoreLocation
 import Foundation
 import HotspotCore
 import LinkBatonCore
+import LoginItems
 import Network
 import ServiceManagement
 import SystemConfiguration
@@ -405,22 +406,16 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
   }
 
   private func syncLaunchAtLogin(enabled: Bool) -> String? {
-    let service = SMAppService.mainApp
-    let status = service.status
     let settingsHint = "“系统设置 → 通用 → 登录项与扩展”"
     let updateIssue = "macOS 登录项未能更新，请在\(settingsHint)中检查本应用。"
     do {
-      if enabled {
-        if status == .enabled { return nil }
-        if status != .requiresApproval { try service.register() }
-        return switch service.status {
-        case .enabled: nil
-        case .requiresApproval: "请在\(settingsHint)中允许本应用自动启动。"
-        default: updateIssue
-        }
+      let status = try SMAppService.mainApp.setLoginItemEnabled(enabled)
+      guard enabled else { return nil }
+      return switch status {
+      case .enabled: nil
+      case .requiresApproval: "请在\(settingsHint)中允许本应用自动启动。"
+      default: updateIssue
       }
-      if status == .enabled || status == .requiresApproval { try service.unregister() }
-      return nil
     } catch {
       return updateIssue
     }

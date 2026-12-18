@@ -11,6 +11,10 @@ let hotspotDep: Package.Dependency =
     revision: "c61dbcbca15696b56f14ac8960cbb5ac585d03af")
 let hotspotCore: Target.Dependency = .product(name: "HotspotCore", package: "sequoia-hotspot")
 
+let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let supportPath = FileManager.default.fileExists(atPath: "\(root)/../Shared/MacSupport/Package.swift")
+    ? "../Shared/MacSupport" : "Vendor/MacSupport"
+
 let package = Package(
   name: "LinkBaton",
   platforms: [.macOS(.v15)],
@@ -18,10 +22,13 @@ let package = Package(
     .library(name: "LinkBatonCore", targets: ["LinkBatonCore"]),
     .executable(name: "LinkBaton", targets: ["LinkBaton"]),
   ],
-  dependencies: [hotspotDep],
+  dependencies: [hotspotDep, .package(path: supportPath)],
   targets: [
     .target(name: "LinkBatonCore"),
-    .executableTarget(name: "LinkBaton", dependencies: ["LinkBatonCore", hotspotCore]),
+    .executableTarget(
+      name: "LinkBaton",
+      dependencies: ["LinkBatonCore", hotspotCore, .product(name: "LoginItems", package: "MacSupport")]
+    ),
     .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore"]),
   ]
 )
