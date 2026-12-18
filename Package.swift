@@ -12,8 +12,10 @@ let hotspotDep: Package.Dependency =
 let hotspotCore: Target.Dependency = .product(name: "HotspotCore", package: "sequoia-hotspot")
 
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-let supportPath = FileManager.default.fileExists(atPath: "\(root)/../Shared/MacSupport/Package.swift")
-    ? "../Shared/MacSupport" : "Vendor/MacSupport"
+// A standalone checkout may have an unrelated Shared directory next to it.
+let useWorkspace = FileManager.default.fileExists(atPath: "\(root)/../mono")
+  && FileManager.default.fileExists(atPath: "\(root)/../Shared/MacSupport/Package.swift")
+let supportPath = useWorkspace ? "../Shared/MacSupport" : "Vendor/MacSupport"
 
 let package = Package(
   name: "LinkBaton",
