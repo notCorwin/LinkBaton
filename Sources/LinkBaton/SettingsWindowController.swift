@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import LinkBatonCore
 import SwiftUI
 
@@ -13,13 +14,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
       contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
       backing: .buffered, defer: false
     )
-    window.title = "\(AppConstants.displayName) 设置"
-    window.titleVisibility = .hidden
-    window.titlebarAppearsTransparent = true
-    window.isMovableByWindowBackground = true
+    WindowPresentation.configureUtilityWindow(
+      window, title: "\(AppConstants.displayName) 设置", hideTitle: true,
+      collectionBehavior: [.managed, .primary]
+    )
     window.identifier = NSUserInterfaceItemIdentifier("com.nowaywastaken.linkbaton.settings")
-    window.collectionBehavior = [.managed, .primary]
-    window.isReleasedWhenClosed = false
     window.contentView = nil
     super.init(window: window)
     window.delegate = self
@@ -44,10 +43,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
       }
     }
     super.showWindow(sender)
-    window.deminiaturize(sender)
-    window.makeKeyAndOrderFront(sender)
+    WindowPresentation.activateAndShow(window, switchToRegular: false)
     if opening && !model.config.username.isEmpty { window.makeFirstResponder(nil) }
-    NSApp.activate(ignoringOtherApps: true)
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool { !model.isSavingConfig }

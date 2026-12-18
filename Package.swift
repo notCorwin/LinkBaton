@@ -29,7 +29,11 @@ let package = Package(
     .target(name: "LinkBatonCore"),
     .executableTarget(
       name: "LinkBaton",
-      dependencies: ["LinkBatonCore", hotspotCore, .product(name: "LoginItems", package: "MacSupport")]
+      dependencies: [
+        "LinkBatonCore", hotspotCore,
+        .product(name: "AppLifecycle", package: "MacSupport"),
+        .product(name: "LoginItems", package: "MacSupport"),
+      ]
     ),
     .testTarget(name: "LinkBatonTests", dependencies: ["LinkBatonCore"]),
   ]

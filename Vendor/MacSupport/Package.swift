@@ -7,7 +7,7 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 func contains(_ directory: String) -> Bool {
     FileManager.default.fileExists(atPath: root.appendingPathComponent(directory).path)
 }
-let modules = ["LoginItems", "SettingsUI", "WindowAccess"].filter { contains("Sources/\($0)") }
+let modules = ["AppLifecycle", "LoginItems", "SettingsUI", "WindowAccess"].filter { contains("Sources/\($0)") }
 let tested = modules.filter { contains("Tests/\($0)Tests") }
 
 let package = Package(

@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import CoreLocation
 import Foundation
 import HotspotCore
@@ -41,6 +42,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
   private var wifiRecoveryDetail = ""
   private var pathMonitor: NWPathMonitor?
   private var addressMonitor: SCDynamicStore?
+  private let workspaceObservers = NotificationObserverBag()
   private var campusSearchTask: Task<Void, Never>?
   private var networkTimeout: Task<Void, Never>?
   private var configSaveTask: Task<Bool, Error>?
@@ -109,12 +111,14 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     wifiMonitor.start()
     startAddressMonitoring()
 
-    let nc = NSWorkspace.shared.notificationCenter
-    nc.addObserver(
-      self, selector: #selector(networkWillSleep), name: NSWorkspace.willSleepNotification,
-      object: nil)
-    nc.addObserver(
-      self, selector: #selector(networkDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+    workspaceObservers.invalidate()
+    workspaceObservers.observeWorkspace([NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification]) { [weak self] name in
+      if name == NSWorkspace.willSleepNotification {
+        self?.networkWillSleep()
+      } else {
+        self?.networkDidWake()
+      }
+    }
     startPathMonitoring()
 
     if locationManager.authorizationStatus == .notDetermined {
@@ -132,7 +136,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     pauseNetworking()
     if let addressMonitor { SCDynamicStoreSetDispatchQueue(addressMonitor, nil) }
     addressMonitor = nil
-    NSWorkspace.shared.notificationCenter.removeObserver(self)
+    workspaceObservers.invalidate()
     hotspot.setEnabled(false)
     wifiMonitor.stop()
     await engine.stop()
@@ -334,7 +338,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
   }
 
-  @objc private func networkWillSleep() {
+  private func networkWillSleep() {
     guard lifecycle.isRunning else { return }
     lifecycle = .sleeping
     pauseNetworking()
@@ -343,7 +347,7 @@ final class AppModel: NSObject, @preconcurrency CLLocationManagerDelegate {
     Task { await engine.request() }
   }
 
-  @objc private func networkDidWake() {
+  private func networkDidWake() {
     guard case .sleeping = lifecycle else { return }
     lifecycle = .running(nil)
     startPathMonitoring()

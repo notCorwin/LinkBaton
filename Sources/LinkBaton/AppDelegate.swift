@@ -1,4 +1,5 @@
 import AppKit
+import AppLifecycle
 import Foundation
 import LinkBatonCore
 import ServiceManagement
@@ -7,12 +8,13 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var instanceLock: AppInstanceLock?, statusBar: StatusBarController?,
     settingsWindow: SettingsWindowController?
+  private let notifications = NotificationObserverBag()
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     setupMainMenu()
-    NotificationCenter.default.addObserver(
-      self, selector: #selector(windowVisibilityChanged), name: NSWindow.willCloseNotification,
-      object: nil)
+    notifications.observe(NSWindow.willCloseNotification) { [weak self] _ in
+      DispatchQueue.main.async { [weak self] in self?.updateActivationPolicy() }
+    }
     if CommandLine.arguments.contains("--unregister") {
       try? SMAppService.mainApp.unregister()
       NSApp.terminate(nil)
@@ -33,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       NSApp.terminate(nil)
       return
     }
-    NSApp.setActivationPolicy(.accessory)
+    WindowPresentation.setActivationPolicy(.accessory)
     AppModel.shared.start()
     statusBar = StatusBarController(model: AppModel.shared)
     updateActivationPolicy()
@@ -54,56 +56,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    NotificationCenter.default.removeObserver(
-      self, name: NSWindow.willCloseNotification, object: nil)
+    notifications.invalidate()
     statusBar?.stop()
     statusBar = nil
   }
 
   func openSettingsWindow() {
     settingsWindow = settingsWindow ?? SettingsWindowController(model: .shared)
-    NSApp.setActivationPolicy(.regular)
+    WindowPresentation.setActivationPolicy(.regular)
     settingsWindow?.showWindow(nil)
   }
 
-  @objc private func windowVisibilityChanged() {
-    DispatchQueue.main.async { [weak self] in self?.updateActivationPolicy() }
-  }
-
   private func updateActivationPolicy() {
-    NSApp.setActivationPolicy(
+    WindowPresentation.setActivationPolicy(
       (settingsWindow?.window?.isVisible == true || NSApp.modalWindow?.isVisible == true)
         ? .regular : .accessory)
   }
 
   private func setupMainMenu() {
-    func submenu(_ title: String, _ items: [(String, Selector?, String)]) -> NSMenuItem {
-      let m = NSMenu(title: title)
-      for (t, sel, k) in items {
-        if let sel {
-          m.addItem(withTitle: t, action: sel, keyEquivalent: k)
-        } else {
-          m.addItem(.separator())
-        }
-      }
-      let i = NSMenuItem()
-      i.submenu = m
-      return i
-    }
-    let main = NSMenu()
-    main.addItem(
-      submenu("", [("退出 \(AppConstants.displayName)", #selector(NSApplication.terminate(_:)), "q")])
+    NSApp.mainMenu = AppMenu.make(
+      appTitle: "",
+      appEntries: [
+        .item(
+          title: "退出 \(AppConstants.displayName)",
+          action: #selector(NSApplication.terminate(_:)),
+          keyEquivalent: "q")
+      ],
+      editTitle: "编辑",
+      editEntries: AppMenu.standardEditEntries(
+        undo: "撤销", redo: "重做", cut: "剪切", copy: "拷贝", paste: "粘贴", selectAll: "全选"),
+      windowTitle: "窗口",
+      windowEntries: AppMenu.standardWindowEntries(close: "关闭窗口")
     )
-    main.addItem(
-      submenu(
-        "编辑",
-        [
-          ("撤销", Selector(("undo:")), "z"), ("重做", Selector(("redo:")), "Z"), ("", nil, ""),
-          ("剪切", #selector(NSText.cut(_:)), "x"), ("拷贝", #selector(NSText.copy(_:)), "c"),
-          ("粘贴", #selector(NSText.paste(_:)), "v"), ("全选", #selector(NSText.selectAll(_:)), "a"),
-        ]))
-    main.addItem(submenu("窗口", [("关闭窗口", #selector(NSWindow.performClose(_:)), "w")]))
-    NSApp.mainMenu = main
   }
 
   private func showStartupError(_ message: String) {
@@ -111,15 +95,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     alert.messageText = AppConstants.displayName
     alert.informativeText = message
     alert.addButton(withTitle: "好")
-    NSApp.setActivationPolicy(.regular)
+    WindowPresentation.setActivationPolicy(.regular)
     alert.layout()
     let w = alert.window
     w.center()
     if let s = w.screen {
       w.setFrameOrigin(NSPoint(x: w.frame.minX, y: s.visibleFrame.midY - w.frame.height / 2))
     }
-    w.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    WindowPresentation.activateAndShow(w, switchToRegular: false)
     alert.runModal()
     updateActivationPolicy()
   }
